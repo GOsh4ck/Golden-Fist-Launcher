@@ -325,6 +325,10 @@ void vertices() {
                     "    v2 = vec4(intBitsToFloat(R[3].x), intBitsToFloat(R[3].x), intBitsToFloat(R[3].x), intBitsToFloat(R[3].x));\n}\n";
     VertexLight l = vertex_light(s);
     assert(l.colours == 1u && l.ambient == 4u);
+    // (A picture's place with a number of that light left in its third part: no light. One jacket's shader has it.)
+    s.replace(s.find("    v2 = "), 0, "    v3 = vec4(intBitsToFloat(R[2].x), intBitsToFloat(R[2].y), intBitsToFloat(R[3].x), intBitsToFloat(R[3].x));\n");
+    l = vertex_light(s);
+    assert(l.colours == 1u && l.ambient == 4u);
     // Turned by a matrix: no colour.
     s = "void main() {\n" + fetch(halves.c_str(), "R[1]") + "            int tx = floatBitsToInt(mul_ni(intBitsToFloat(R[1].x), intBitsToFloat(int(cbv2.v[0u].x))));\n            R[1].x = tx;\n    v0 = " + out + "}\n";
     l = vertex_light(s);

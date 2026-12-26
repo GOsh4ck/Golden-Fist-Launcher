@@ -1461,10 +1461,11 @@ VertexLight vertex_light(const std::string& glsl) {
         const std::vector<std::string_view> parts = variables(e);
         if (parts.size() < 3) return;
         std::string which;
-        bool colour = true, ambient = false, flash = false;
+        // (A light has all three: where a picture's place goes out, two numbers, the third may be left over from one.)
+        bool colour = true, ambient = true, flash = false;
         for (int i = 0; i < 3; ++i) {
             const Sources s = flow.from(parts[static_cast<size_t>(i)]);
-            ambient = ambient || s.contains("ambient");
+            ambient = ambient && s.contains("ambient");
             flash = flash || s.contains("flash");
             if (s.size() != 1 || !std::string_view(*s.begin()).starts_with("colour") || s.begin()->back() != "xyz"[i]) {
                 colour = false;
