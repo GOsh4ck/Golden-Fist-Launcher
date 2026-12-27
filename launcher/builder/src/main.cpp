@@ -1021,7 +1021,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     } else {
         fs::remove_all(generated, ec);
         if (const Ran ran = run_logged({{build.kit.recomp, (work / "Tekken.rpx").string(), generated.string()}}); !ran.ok()) {
-            fail("translating the game's code failed: " + ran.reason());
+            fail("translating the game's code failed: " + ran.reason() + if_full(work, 50'000'000));
         }
         if (!std::ofstream(generated / ".translated")) fail("cannot write in " + generated.string());
         if (!keep) fs::remove(work / "Tekken.rpx", ec);
@@ -1055,7 +1055,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     if (const Ran ran = run_logged({{(build.kit.folder / "bin/cafe-recomp").string(), (work / "Tekken.rpx").string(),
                                      generated.string()}});
         !ran.ok()) {
-        fail("translating the game's code failed: " + ran.reason());
+        fail("translating the game's code failed: " + ran.reason() + if_full(work, 50'000'000));
     }
     // (Each step's leftovers go as soon as they are not needed: the copy
     // step needs their room when the work folder is on the install's file
@@ -1145,7 +1145,10 @@ int install(const Options& options) {
     uint64_t needed = program_room(options, target);
     std::error_code ec;
     for (const auto& [path, size] : game.files()) {
-        if (!fs::exists(fs::symlink_status(target / "game" / path, ec))) needed += size;
+        const fs::path file = target / "game" / path;
+        if (fs::exists(fs::symlink_status(file, ec))) continue;
+        needed += size;
+        fs::remove(file.string() + ".part", ec); // (an install stopped while it copied this file: its room is needed)
     }
     check_space(target, needed, "the game");
     Build build = prepare(options);

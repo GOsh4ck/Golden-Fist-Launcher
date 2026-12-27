@@ -423,11 +423,15 @@ void copy_title(Source& source, const fs::path& game, uint32_t& changed) {
             }
         } catch (...) {
             ::close(fd);
+            fs::remove(part, ec); // (on a full disk it would take the room the next try needs)
             throw;
         }
         // On disk before it gets its name: a file with its name is complete.
         if (host::file::sync_data(fd) != 0) {
+            const int why = errno;
             ::close(fd);
+            fs::remove(part, ec);
+            errno = why;
             fail_errno("cannot write " + part.string());
         }
         if (::close(fd) != 0) fail_errno("cannot write " + part.string());

@@ -1963,6 +1963,15 @@ void update_all(const fs::path& golden, const fs::path& scratch) {
                  display_name(h.model.facts(), "josie") + " gets the newest pack, made from your own Tekken 7.");
         CHECK_EQ(all->describe.explain, std::string("One part to bring up to date:"));
     }});
+    // The game's program is gone: the game is built again, its record says this launcher's or not.
+    replay(installed, Caps::linux_caps(), scratch / "p1-gone", {0, [](Harness& h) {
+        Facts f = h.model.facts();
+        CHECK(!f.no_program && !update_ready(f));
+        f.no_program = true;
+        CHECK(update_ready(f) && update_plan(f).game && older_game(f).empty());
+        f.install.state = InstallState::kNone;
+        CHECK(!update_ready(f));
+    }});
     current = "update plan: the game program and the fighters";
     replay(fixture(golden, "update-ready"), Caps::linux_caps(), scratch / "p2", {0, [](Harness& h) {
         const UpdatePlan p = update_plan(h.model.facts());

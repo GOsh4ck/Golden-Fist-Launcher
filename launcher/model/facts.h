@@ -301,6 +301,7 @@ struct Facts {
     // The install.
     Install install;        // state, folder, the unfinished install's .wua
     std::string game_built; // what built the installed program (built_version / installed_by), empty: unknown
+    bool no_program = false; // the installed game's program is gone or empty (Linux): an update builds it again
     bool icon = false;      // <folder>/icon.png is there (the banner's)
     fs::path chosen_game;   // a .wua chosen or given (Linux: shown in the card)
     // The copies chosen for Tekken 3's characters (launcher.ini, LauncherSettings): the status asks about them, an

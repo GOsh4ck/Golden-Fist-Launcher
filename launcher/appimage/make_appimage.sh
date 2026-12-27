@@ -438,9 +438,10 @@ appimage_extracted_*)
     # Without FUSE the runtime unpacks the AppImage into /tmp (or $TMPDIR), 330 MB, and says nothing when the room runs
     # out there: files are cut short or empty, and what they belong to fails later. So every file is looked at (its size),
     # and a launcher that updates itself to this one keeps the version it has when --version ends with an error.
-    if files=$(find "$here" -type f -printf '%s %P\n' 2>/dev/null) && command -v awk >/dev/null &&
-        ! printf '%s\n' "$files" | awk '!there { all[$0]; n++; next } $0 in all { whole++ }
-            END { exit !(n > 0 && whole == n) }' "$here/.files" there=1 -; then
+    # (Where find or awk is missing or cannot do this, nothing is looked at.)
+    if command -v awk >/dev/null && ! find "$here" -type f -printf '%s %P\n' 2>/dev/null |
+        awk '!there { all[$0]; n++; next } { seen++ } $0 in all { whole++ }
+            END { exit seen && !(n > 0 && whole == n) }' "$here/.files" there=1 -; then
         echo "There is not enough room in ${here%/*} to unpack Golden Fist Launcher (350 MB): make room there, or set" \
             "TMPDIR to a folder with room." >&2
         rm -rf "$here"
