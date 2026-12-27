@@ -151,7 +151,7 @@ Get the newest version from the **[latest release](https://github.com/Petexy/Gol
 
 | System | File | How |
 | --- | --- | --- |
-| Linux | `Golden_Fist_Launcher-x86_64.AppImage` | Make it executable and start it. It needs glibc 2.39 or newer and brings all it builds the game with. |
+| Linux | `Golden_Fist_Launcher-x86_64.AppImage` | Make it executable and start it. It needs glibc 2.39 or newer and brings all it builds the game with. Where AppImages don't start (no FUSE), take the `.tar.gz` of the same name: a folder to unpack. |
 | Linux on 64-bit ARM | `Golden_Fist_Launcher-aarch64.AppImage` | The same for ARM64 PCs, such as Apple silicon Macs with Asahi Linux (`uname -m` says `aarch64`). |
 | Android | `Golden_Fist_Launcher-android-arm64.apk` | Install it on a phone with Android 13 or newer (allow installs from your browser or file manager). The app builds the game on the phone from your `.wua`; added fighters come in a file exported on your PC. |
 | Windows 10/11 (x64) | `Golden_Fist_Launcher-x86_64.exe` | Put it in a folder of your own (not Program Files: it replaces itself when it updates) and double-click it. |

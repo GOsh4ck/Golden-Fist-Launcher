@@ -211,7 +211,10 @@ tested with; to use another (Clang, or GCC 15 or newer), start the launcher
 with `TTT2_COMPILER` naming it: it compiles, and the launcher's links.
 `usr/lib/ttt2/kit/bin/ttt2-build install GAME FOLDER`, in the unpacked
 `.tar.gz`, does the same in a terminal; `ttt2-build check` alone only checks
-that this PC can build the game program.
+that this PC can build the game program. A game that is up to date is offered
+no update: to build it again with another compiler, or with the launcher's own
+again, delete the file `.ttt2-build` in the game's folder, and Home shows
+**UPDATE**.
 
 A launcher you build yourself has a kit for your own PC's Clang (or GCC 15+)
 and SDL 3, shaderc, Vulkan, OpenSSL 3, zstd and zlib libraries; it shows the

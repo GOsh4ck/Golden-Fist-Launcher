@@ -633,6 +633,17 @@ void self_update() {
         CHECK(rig.opened.empty());
     }
     {
+        // Too little room beside the AppImage: said before the download, which is not started.
+        UpdateRig rig;
+        rig.files.room = 10;
+        rig.update.start(1);
+        rig.starter.pump();
+        CHECK(!rig.runner.last().ok);
+        CHECK_EQ(rig.runner.last().detail,
+                 std::string("/home/player needs 1 MB of free space for this: make room and try again."));
+        CHECK(rig.files.steps.empty() && rig.opened.empty());
+    }
+    {
         UpdateRig rig;
         rig.says = "Golden Fist Launcher 0.8.5";
         rig.update.start(1);

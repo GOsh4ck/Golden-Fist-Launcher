@@ -364,6 +364,11 @@ void check_space(const fs::path& folder, uint64_t needed, const std::string& wha
     }
 }
 
+// What a failed step's message adds when less than `needed` is left where it wrote.
+std::string if_full(const fs::path& folder, uint64_t needed) {
+    return free_space(folder) < needed ? ": the disk with " + folder.string() + " is full" : "";
+}
+
 // ---------------------------------------------------------------- the work folder
 
 // run-XXXXXX in the work root, locked while the build runs: a build that
@@ -382,7 +387,16 @@ public:
             if (g_resume && entry.path().filename() == "run-resume") continue;
 #endif
             const int fd = ::open((entry.path() / "lock").c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) continue;
+            if (fd < 0) {
+                // (No lock: a build that has just made its folder, or one whose deletion was cut short.)
+                const bool none = errno == ENOENT;
+                const auto changed = fs::last_write_time(entry.path(), ec);
+                if (none && !ec && fs::file_time_type::clock::now() - changed > std::chrono::hours(1)) {
+                    log("deleting what is left of a work folder: %s", entry.path().c_str());
+                    fs::remove_all(entry.path(), ec);
+                }
+                continue;
+            }
             if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
                 log("deleting the work folder of a build that was stopped: %s", entry.path().c_str());
                 fs::remove_all(entry.path(), ec);
@@ -957,7 +971,7 @@ std::vector<fs::path> compile(const Build& build, const fs::path& generated, con
                 if (!succeeded(ended)) {
                     const bool killed = WIFSIGNALED(ended.status) && WTERMSIG(ended.status) == SIGKILL;
                     fail("compiling " + source.filename().string() + " failed (" + describe(ended) + ")" +
-                         (killed ? ": out of memory? With --jobs fewer compile at a time" : ""));
+                         (killed ? ": out of memory? With --jobs fewer compile at a time" : if_full(objects, 50'000'000)));
                 }
                 largest = std::max(largest, ended.peak_bytes);
 #if defined(__ANDROID__)
@@ -1020,7 +1034,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     step("link", "Linking the game program");
     const fs::path program = work / "libttt2.so"; // (the app loads it: kit.ini links it so on a phone)
     if (const Ran ran = link(build, objects, program); !ran.ok()) {
-        fail("linking the game program failed: " + ran.reason());
+        fail("linking the game program failed: " + ran.reason() + if_full(work, kProgramBytes));
     }
     if (!keep) fs::remove_all(work / "objects", ec);
     return program;
@@ -1056,7 +1070,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     step("link", "Linking the game program");
     const fs::path program = work / "ttt2";
     if (const Ran ran = link(build, objects, program); !ran.ok()) {
-        fail("linking the game program failed: " + ran.reason());
+        fail("linking the game program failed: " + ran.reason() + if_full(work, kProgramBytes));
     }
     if (!build.work->keep()) fs::remove_all(work / "objects", ec);
     return program;
@@ -1127,6 +1141,7 @@ int install(const Options& options) {
     Game game(game_path);
     const std::vector<uint8_t> rpx = game.rpx();
     const fs::path target = install_target(chosen);
+    if (const std::string why = cannot_write(target); !why.empty()) fail(why);
     uint64_t needed = program_room(options, target);
     std::error_code ec;
     for (const auto& [path, size] : game.files()) {
@@ -1156,6 +1171,8 @@ int update(const Options& options) {
     std::error_code ec;
     if (!fs::exists(folder / kMarker, ec)) fail(folder.string() + " holds no complete install of " + kName);
     const std::vector<uint8_t> rpx = Game(folder).rpx();
+    if (const std::string why = cannot_write(folder); !why.empty()) fail(why);
+    fs::remove(folder / (std::string(kName) + ".part"), ec); // (an update stopped while it copied: its room is needed)
     check_space(folder, program_room(options, folder), "the game program");
     Build build = prepare(options);
 

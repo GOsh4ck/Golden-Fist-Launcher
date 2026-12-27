@@ -203,6 +203,12 @@ std::string built_version(const fs::path& folder) {
     return {};
 }
 
+bool has_program(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path program = folder / kProgramName;
+    return fs::is_regular_file(program, ec) && fs::file_size(program, ec) > 0 && !ec;
+}
+
 std::optional<fs::path> find_in_path(std::string_view name) {
     if (name.find('/') != std::string_view::npos) {
         return executable(fs::path(name)) ? std::optional(fs::path(name)) : std::nullopt;

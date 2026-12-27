@@ -142,6 +142,8 @@ struct FakeFiles final : UpdateFiles {
         return Downloader{"/usr/bin/curl", true};
     }
     std::optional<uint64_t> size(const fs::path&) override { return file_size; }
+    std::optional<uint64_t> room = 1'000'000'000;
+    std::optional<uint64_t> free_space(const fs::path&) override { return room; }
     std::string sha256(const fs::path&) override { return sum; }
     bool is_appimage(const fs::path&) override { return appimage; }
     std::string make_executable(const fs::path&, const fs::path&) override { return exec_error; }

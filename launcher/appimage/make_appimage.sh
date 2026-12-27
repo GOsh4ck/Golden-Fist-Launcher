@@ -56,7 +56,7 @@
 # checked to need no newer glibc or libstdc++ than Ubuntu 24.04 has, and no
 # library it lacks (OpenSSL 3's, not 4's), as is the game program that a kit
 # made here links (kit.sh checks its own). AppRun changes nothing of the
-# environment, as the programs the launcher starts (the compiler, Python,
+# environment (but APPIMAGE_EXTRACT_AND_RUN without FUSE), as the programs the launcher starts (the compiler, Python,
 # gamescope, Proton, the game) must not load anything of the AppImage. The
 # checks are release_checks.sh's.
 
@@ -433,6 +433,23 @@ cat >"$appdir/AppRun" <<'EOF'
 #!/bin/sh
 # The AppImage's entry: the launcher, with the environment as it is.
 here=$(dirname "$(readlink -f "$0")")
+case ${here##*/} in
+appimage_extracted_*)
+    # Without FUSE the runtime unpacks the AppImage into /tmp (or $TMPDIR), 330 MB, and says nothing when the room runs
+    # out there: files are cut short or empty, and what they belong to fails later. So every file is looked at (its size),
+    # and a launcher that updates itself to this one keeps the version it has when --version ends with an error.
+    if files=$(find "$here" -type f -printf '%s %P\n' 2>/dev/null) && command -v awk >/dev/null &&
+        ! printf '%s\n' "$files" | awk '!there { all[$0]; n++; next } $0 in all { whole++ }
+            END { exit !(n > 0 && whole == n) }' "$here/.files" there=1 -; then
+        echo "There is not enough room in ${here%/*} to unpack Golden Fist Launcher (350 MB): make room there, or set" \
+            "TMPDIR to a folder with room." >&2
+        rm -rf "$here"
+        exit 1
+    fi
+    # (The next version is started the same way when this one updates itself.)
+    export APPIMAGE_EXTRACT_AND_RUN=1
+    ;;
+esac
 exec "$here/usr/bin/ttt2-launcher" "$@"
 EOF
 chmod 755 "$appdir/AppRun"
@@ -443,6 +460,19 @@ if command -v rsvg-convert >/dev/null; then
 else
     ln -s "$app_id.svg" "$appdir/.DirIcon"
 fi
+
+# What AppRun compares an unpacked AppImage with; tried here with a file cut short.
+rm -f "$appdir/.files"
+(cd "$appdir" && find . -type f ! -name .files -printf '%s %P\n' | sort -k2) >"$appdir/.files"
+unpacked=$build/appimage_extracted_try
+rm -rf "$unpacked"
+cp -al "$appdir" "$unpacked"
+said=$(env -u DISPLAY -u WAYLAND_DISPLAY "$unpacked/AppRun" --version) || die "AppRun refuses a whole AppImage"
+[ "$said" = "ttt2-launcher $version" ] || die "AppRun --version says \"$said\""
+rm "$unpacked/usr/share/ttt2/i18n/ru.txt"
+: >"$unpacked/usr/share/ttt2/i18n/ru.txt"
+if "$unpacked/AppRun" --version >/dev/null 2>&1; then die "AppRun starts an AppImage that was not unpacked whole"; fi
+[ ! -e "$unpacked" ] || die "AppRun leaves an AppImage that was not unpacked whole"
 
 # 3. The runtime, downloaded once.
 runtime=$cache/runtime-$machine

@@ -13,9 +13,9 @@ Already have 0.8.0 or older? Click **Update** on the launcher's "new version" no
 
 - **Golden_Fist_Launcher-x86_64.exe** (Windows 10/11, 64-bit): put it in a folder of your own (not Program Files) and double-click it. It isn't code-signed, so Windows may warn about an unknown publisher: click **More info**, then **Run anyway**. On its first start it downloads about 30 MB of tools it needs, only once. It tells you when a new release is out and updates itself.
 - **Golden_Fist_Launcher-x86_64.AppImage** (Linux on an Intel or AMD processor, Steam Deck): make it executable and start it. It tells you when a new release is out and updates itself.
-- **Golden_Fist_Launcher-x86_64.tar.gz** (Linux on an Intel or AMD processor): the same launcher as a folder, for systems where AppImages don't start (no FUSE). Unpack it and start `Golden_Fist_Launcher-x86_64/golden-fist-launcher`. It doesn't update itself.
+- **Golden_Fist_Launcher-x86_64.tar.gz** (Linux on an Intel or AMD processor): the same launcher as a folder, for systems where AppImages don't start (no FUSE). Unpack it and start `Golden_Fist_Launcher-x86_64/golden-fist-launcher`. It doesn't update itself: unpack the new one over the old folder, start it and click **UPDATE**.
 - **Golden_Fist_Launcher-aarch64.AppImage** (Linux on a 64-bit ARM processor, such as an Apple silicon Mac with Asahi Linux): as the x86_64 AppImage.
-- **Golden_Fist_Launcher-aarch64.tar.gz** (Linux on a 64-bit ARM processor): the same as a folder. Unpack it and start `Golden_Fist_Launcher-aarch64/golden-fist-launcher`.
+- **Golden_Fist_Launcher-aarch64.tar.gz** (Linux on a 64-bit ARM processor): the same as a folder. Unpack it and start `Golden_Fist_Launcher-aarch64/golden-fist-launcher`. It doesn't update itself either.
 - **Golden_Fist_Launcher-android-arm64.apk** (Android 13 or newer on a 64-bit ARM phone or tablet): open it on the device to install it, allowing installs from your browser or file manager if Android asks. The app builds the game on the device from your own `.wua`.
 
 `uname -m` in a terminal says which kind of processor a Linux PC has: `x86_64` or `aarch64`.
