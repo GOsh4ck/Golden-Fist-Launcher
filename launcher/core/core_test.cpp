@@ -964,6 +964,21 @@ void test_compiler(const fs::path& root) {
           "compiler: a versioned Clang, the newest that will do");
     ::setenv("PATH", saved_path.c_str(), 1);
     if (cxx) ::setenv("CXX", saved_cxx.c_str(), 1);
+
+    // The kit's own, where it has one.
+    check(!kit_compiler({}) && !kit_compiler(root / "kit"), "compiler: a kit without its own");
+    fs::create_directories(root / "kit/toolchain/bin");
+    write(root / "kit/toolchain/bin/clang++", "");
+    write(root / "kit/toolchain/VERSION", "Clang 21.1.8\n");
+    const auto own = kit_compiler(root / "kit");
+    check(own && own->own && own->name == "Clang 21.1.8" && own->path == root / "kit/toolchain/bin/clang++",
+          "compiler: the kit's own");
+    setenv("TTT2_COMPILER", "g++-15", 1);
+    const auto named = kit_compiler(root / "kit");
+    check(named && !named->own && named->name == "g++-15", "compiler: the one named in place of the kit's");
+    unsetenv("TTT2_COMPILER");
+    fs::remove(root / "kit/toolchain/bin/clang++");
+    check(kit_compiler(root / "kit").has_value(), "compiler: a damaged kit's is not looked for on the PC");
 }
 
 void test_actions() {

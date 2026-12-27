@@ -151,11 +151,11 @@ Get the newest version from the **[latest release](https://github.com/Petexy/Gol
 
 | System | File | How |
 | --- | --- | --- |
-| Linux | `Golden_Fist_Launcher-x86_64.AppImage` | Make it executable and start it. The launcher runs on glibc 2.39 or newer; the game it builds needs the libraries under [What you need](#what-you-need). |
+| Linux | `Golden_Fist_Launcher-x86_64.AppImage` | Make it executable and start it. It needs glibc 2.39 or newer and brings all it builds the game with. |
 | Linux on 64-bit ARM | `Golden_Fist_Launcher-aarch64.AppImage` | The same for ARM64 PCs, such as Apple silicon Macs with Asahi Linux (`uname -m` says `aarch64`). |
 | Android | `Golden_Fist_Launcher-android-arm64.apk` | Install it on a phone with Android 13 or newer (allow installs from your browser or file manager). The app builds the game on the phone from your `.wua`; added fighters come in a file exported on your PC. |
 | Windows 10/11 (x64) | `Golden_Fist_Launcher-x86_64.exe` | Put it in a folder of your own (not Program Files: it replaces itself when it updates) and double-click it. |
-| Steam Deck | `Golden_Fist_Launcher-x86_64.AppImage` | In Desktop Mode, as on Linux. SteamOS can't install packages, so the launcher tells you which tools must come from a toolbox or distrobox container. |
+| Steam Deck | `Golden_Fist_Launcher-x86_64.AppImage` | In Desktop Mode, as on Linux. SteamOS can't install packages, and needs none: the compiler and the game's libraries are in the AppImage. |
 
 The `.exe` is not code-signed, so Windows Defender may flag a new release by guess. More about each launcher:
 [Golden Fist Launcher](docs/LAUNCHER.md).
@@ -168,9 +168,9 @@ The `.exe` is not code-signed, so Windows Defender may flag a new release by gue
   ([how to check yours](docs/PLAYING.md#your-copy-of-the-game)).
 - **A PC or an Android phone.** A PC needs an x86-64-v3 processor (AVX2 and FMA: Intel Haswell, AMD Excavator or newer) or, on Linux, a 64-bit
   ARM one, a Vulkan 1.3 graphics driver, and room for the installed game (16 GB) and its build (on Windows, with the tools, plan about 30 GB).
-  - **Linux**: Clang (or GCC 15+) and the SDL 3.2+, shaderc, Vulkan, OpenSSL 3, zstd and zlib libraries, to build
-    the game program on your PC. The launcher checks for them and shows the command that installs what's missing.
-    (Ubuntu 24.04 has no SDL 3.2 yet.)
+  - **Linux**: nothing to install, on image-based systems (SteamOS, Bazzite, Fedora Silverblue) too: the AppImage
+    brings the compiler that builds the game program on your PC and the libraries the game uses. Only the optional
+    Get FSR 4 and Get Neural Rendering build with your PC's own tools ([details](docs/LAUNCHER.md#what-it-needs)).
   - **Windows**: nothing to install; the first setup downloads the tools it needs.
   - **Android**: Android 13 or newer on a 64-bit (arm64) phone with a Vulkan driver; for Adreno graphics chips the app
     brings its own (Turnip). The app carries everything it needs to build the game; the game then plays from your
@@ -263,7 +263,9 @@ the Barlow, Barlow Condensed and JetBrains Mono fonts (SIL Open Font License
 
 The Android app also carries LLVM's clang and lld with the libraries the game is linked with, to build the game
 on the phone, and Mesa's Turnip Vulkan driver for Adreno graphics chips, each under its own license (the app's
-`NOTICE.txt` holds every license text).
+`NOTICE.txt` holds every license text). The Linux AppImages and `.tar.gz` files carry LLVM's clang and lld with the
+game's libraries too, and to build with them the GNU C Library's development files (LGPL-2.1 or later) and Linux kernel
+headers (GPL-2.0 with the Linux-syscall-note): `usr/lib/ttt2/kit/NOTICE` in them has each one's license.
 
 ## Acknowledgements
 

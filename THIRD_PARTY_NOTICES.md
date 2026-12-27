@@ -108,5 +108,11 @@ that script fetches each pinned to its SHA-256 (shaderc: the NDK's own source).
 | DLSSNR-AMD (mochizuki0323; with the third-party parts its `THIRD_PARTY.md` names) | MIT (its `LICENSE` and `THIRD_PARTY.md`, put beside the plugin as `DLSSNR-AMD-LICENSE` and `DLSSNR-AMD-THIRD_PARTY.md`) | `tools/characters/ttt2char/dlss5.lock.json` (commit and SHA-256 on GitLab) | the game on RDNA 4 (AMD Radeon RX 9000 series) when Neural Rendering is on: the launcher's Get Neural Rendering downloads its source and builds this project's plugin (`plugins/nr`) with it on the player's PC, on request; this project contains none of its code and no release ships it. The network's files are made there from the player's own `nvngx_dlssnr.dll` (NVIDIA's, under NVIDIA's licence), of which this project has nothing |
 | glslang 16.5.0 (Khronos Group) | BSD 3-Clause and others (its `LICENSE.txt`) | `tools/characters/ttt2char/dlss5.lock.json` | Get Neural Rendering on Linux: compiles the shaders on the player's PC, then is removed (on Windows it is built from the source named above) |
 
-On Linux the game program and the kit's programs also link the system's SDL3 (zlib), shaderc (Apache-2.0), the Vulkan
+The AppImage's (and the `.tar.gz`'s) kit has its own compiler and the libraries the game is linked with; its `NOTICE`
+(`usr/lib/ttt2/kit/NOTICE`) names each with its version and license and holds the texts. They are LLVM's Clang, LLD,
+libc++, libunwind and compiler-rt (Apache-2.0 with the LLVM exception; `tools/linux/toolchain.sh`), Debian 12's glibc
+headers, start files and libraries to link with (LGPL-2.1-or-later) and Linux kernel headers (GPL-2.0 with the
+Linux-syscall-note; `tools/linux/debian.lock.json`), and SDL 3, shaderc, OpenSSL 3.5.10, zstd and zlib
+(`tools/linux/kit.sh`). In a launcher built from source,
+the game program and the kit's programs link the system's SDL3 (zlib), shaderc (Apache-2.0), the Vulkan
 loader (Apache-2.0), OpenSSL (Apache-2.0), zstd (BSD) and zlib; see `README.md` (License).

@@ -666,7 +666,13 @@ void App::home_first_run(const Box& crimson, const Box& blue) {
 #else
         {tr("home.space", "Space"), {{tr("home.install_space", "About 16 GB, plus 3 GB while building"), kValue}}, false},
         {tr("home.this_pc", "This PC"),
-         {{kProcessor == Processor::aarch64
+         {{f.own_compiler // (the AppImage's kit: only the processor is left to check)
+               ? kProcessor == Processor::aarch64
+                     ? tr("home.this_pc_own_arm64", "A 64-bit ARM processor: checked first. The compiler comes with "
+                                                    "the launcher")
+                     : tr("home.this_pc_own", "An x86-64-v3 processor: checked first. The compiler comes with the "
+                                              "launcher")
+           : kProcessor == Processor::aarch64
                ? tr("home.this_pc_value_arm64", "A C++ compiler and a 64-bit ARM processor: checked first")
                : tr("home.this_pc_value", "A C++ compiler and an x86-64-v3 processor: checked first"),
            kValue}},

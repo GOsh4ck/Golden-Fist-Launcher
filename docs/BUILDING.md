@@ -39,8 +39,8 @@ On Arch Linux:
 
 ```bash
 sudo pacman -S --needed base-devel git cmake ninja clang python zstd zlib openssl vulkan-headers vulkan-icd-loader sdl3 shaderc mingw-w64-gcc
-# and for the launcher's release programs (openssl-3: the OpenSSL the players' systems have, for the AppImage's kit)
-sudo pacman -S --needed lld squashfs-tools openssl-3 libx11 libxext libxrandr libxcursor libxfixes libxi libxss libxtst libxkbcommon wayland wayland-protocols libdecor libpulse pipewire alsa-lib systemd-libs dbus mesa
+# and for the launcher's release programs (openssl-3: for an AppImage made without --kit)
+sudo pacman -S --needed lld llvm perl squashfs-tools openssl-3 libx11 libxext libxrandr libxcursor libxfixes libxi libxss libxtst libxkbcommon wayland wayland-protocols libdecor libpulse pipewire alsa-lib systemd-libs dbus mesa
 ```
 
 On Fedora (x86-64 and ARM64):
@@ -48,7 +48,7 @@ On Fedora (x86-64 and ARM64):
 ```bash
 sudo dnf install git cmake ninja-build clang gcc-c++ python3 python3-numpy python3-pillow libzstd-devel zlib-ng-compat-devel openssl-devel vulkan-headers vulkan-loader-devel SDL3-devel libshaderc-devel mingw64-gcc
 # and for the launcher's release programs
-sudo dnf install lld llvm squashfs-tools librsvg2-tools libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXfixes-devel libXi-devel libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel wayland-protocols-devel libdecor-devel pulseaudio-libs-devel pipewire-devel alsa-lib-devel systemd-devel dbus-devel mesa-libGL-devel mesa-libEGL-devel mesa-libgbm-devel
+sudo dnf install lld llvm perl make squashfs-tools librsvg2-tools libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXfixes-devel libXi-devel libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel wayland-protocols-devel libdecor-devel pulseaudio-libs-devel pipewire-devel alsa-lib-devel systemd-devel dbus-devel mesa-libGL-devel mesa-libEGL-devel mesa-libgbm-devel
 ```
 
 Fedora's Clang makes position-independent programs only when told to, and the launcher's kit is left out without
@@ -104,17 +104,26 @@ To make an AppImage of the launcher (the launcher, its kit and the character
 importer; nothing of the game):
 
 ```bash
-python3 tools/setup_deps.py --launcher           # SDL 3's source, built into the launcher
-launcher/appimage/make_appimage.sh Golden_Fist_Launcher-x86_64.AppImage build-appimage
+python3 tools/setup_deps.py --launcher --windows  # SDL 3's and shaderc's sources
+tools/linux/toolchain.sh "$(uname -m)" kit-work/deps kit-work/toolchain   # its compiler (the first time an hour, 6 GB)
+tools/linux/kit.sh kit-work/deps kit-work/toolchain build-kit      # the kit, with that compiler and the libraries
+launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit "Golden_Fist_Launcher-$(uname -m).AppImage" build-appimage
 ```
+
+`tools/linux/toolchain.sh` builds LLVM's Clang, LLD and C++ library from
+source against Debian 12's glibc 2.36 (`tools/linux/debian.py` fetches its
+packages, pinned), and `kit.sh` SDL 3, shaderc, OpenSSL, zstd, zlib and the
+runtime with them, so what comes out does not depend on the system it was made
+on; both also need Perl, `pkg-config` and `wayland-scanner`. Without `--kit`
+the AppImage holds a kit for the player's own compiler and libraries instead,
+which is quicker to try something with.
 
 It builds in a folder of its own (here `build-appimage`; Git ignores it and
 the AppImage), needs LLD, `mksquashfs` and MinGW (for the kit's helpers;
 `--without-helpers` makes one to try without them),
 and downloads the AppImage runtime once (`--runtime-cache DIR` says where).
-The AppImage is for the kind of processor it is made on: on an ARM64 PC name
-it `Golden_Fist_Launcher-aarch64.AppImage`. The kit in it is compiled and
-started while it is made, so there is no cross-building.
+The AppImage is for the kind of processor it is made on. The kit in it is
+compiled and started while it is made, so there is no cross-building.
 What the AppImage needs on a player's PC: [The AppImage](LAUNCHER.md#the-appimage).
 
 ## The Windows launcher

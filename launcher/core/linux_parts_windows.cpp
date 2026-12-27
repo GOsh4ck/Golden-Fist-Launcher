@@ -24,6 +24,8 @@ std::vector<std::string> missing_cpu_features() {
     return {};
 #endif
 }
+std::optional<Compiler> kit_compiler(const fs::path&) { return std::nullopt; }
+
 std::optional<Compiler> find_compiler(std::string* why) {
     if (why) *why = "the Windows setup brings its own compiler";
     return std::nullopt;

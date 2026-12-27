@@ -721,11 +721,12 @@ void self_update() {
 struct FakeProbe final : Probe {
     bool game = true;
     std::vector<std::string> missing;
-    bool compiler = true;
+    bool compiler = true, own = false;
     uint64_t free = 100'000'000'000, work_system = 1;
     bool exists(const fs::path&) override { return game; }
     std::vector<std::string> missing_cpu_features() override { return missing; }
     std::optional<Compiler> find_compiler(std::string* why) override {
+        if (own) return Compiler{"/kit/toolchain/bin/clang++", "Clang 21.1.8", true};
         if (compiler) return Compiler{"/usr/bin/clang++", "clang++ 21.1.6"};
         if (why) *why = "no C++ compiler was found";
         return std::nullopt;
@@ -770,6 +771,10 @@ void preflight() {
     CHECK_EQ(checks[0].detail, std::string("TTT2.wua"));
     CHECK_EQ(checks[2].detail, std::string("clang++ 21.1.6 (/usr/bin/clang++)"));
     CHECK(checks[3].detail.ends_with("needed (the game, and building its program)"));
+    probe.own = true;
+    checks = run_checks(game, folder, work, probe, Processor::x86_64);
+    CHECK_EQ(checks[2].detail, std::string("Comes with the launcher (Clang 21.1.8)"));
+    probe.own = false;
 
     probe.game = false;
     probe.missing = {"avx2", "bmi2", "fma"};

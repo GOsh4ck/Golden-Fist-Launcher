@@ -53,7 +53,11 @@ std::vector<Check> run_checks(const fs::path& game, const fs::path& folder, cons
     std::string why;
     const std::string compiler_title = tr("preflight.compiler", "C++ compiler");
     if (const auto compiler = probe.find_compiler(&why)) {
-        checks.push_back({true, compiler_title, compiler->name + " (" + path_utf8(compiler->path) + ")", {}});
+        checks.push_back({true, compiler_title,
+                          compiler->own ? tr("preflight.compiler_own", "Comes with the launcher ({compiler})",
+                                             {{"compiler", compiler->name}})
+                                        : compiler->name + " (" + path_utf8(compiler->path) + ")",
+                          {}});
     } else {
         const Distro distro = probe.distro();
         const std::string command = install_command(distro, {Package::kCompiler});
