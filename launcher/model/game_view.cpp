@@ -217,7 +217,8 @@ void installed(const Facts& facts, GameView& v) {
         v.body.push_back(l);
     } else if (update) {
         Line l = note_line(Icon::kInfo,
-                           facts.game_built.empty()
+                           facts.no_program ? again
+                           : facts.game_built.empty()
                                ? tr("game.not_built_here", "This game program was not built by the launcher. Update "
                                                            "builds it again from the game in its folder.")
                            : facts.caps.windows

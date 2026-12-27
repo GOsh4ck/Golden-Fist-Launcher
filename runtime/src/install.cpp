@@ -423,17 +423,33 @@ void copy_title(Source& source, const fs::path& game, uint32_t& changed) {
             }
         } catch (...) {
             ::close(fd);
+            fs::remove(part, ec); // (on a full disk it would take the room the next try needs)
             throw;
         }
         // On disk before it gets its name: a file with its name is complete.
         if (host::file::sync_data(fd) != 0) {
+            const int why = errno;
             ::close(fd);
+            fs::remove(part, ec);
+            errno = why;
             fail_errno("cannot write " + part.string());
         }
         if (::close(fd) != 0) fail_errno("cannot write " + part.string());
         fs::rename(part, target);
     }
     progress.finish();
+}
+
+// What was written in FOLDER's file system reaches the disk (the renames too), before a record says it is there.
+void sync(const fs::path& folder) {
+#ifndef _WIN32
+    if (const int fd = ::open(folder.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+        ::syncfs(fd);
+        ::close(fd);
+    }
+#else
+    (void)folder;
+#endif
 }
 
 void install_executable(const fs::path& folder) {
@@ -450,7 +466,11 @@ void install_executable(const fs::path& folder) {
                         ec);
     }
     if (!ec) host::file::replace(part, target, ec);
-    if (ec) fail("cannot copy the executable to " + target.string() + ": " + ec.message());
+    if (ec) {
+        const std::string why = ec.message();
+        fs::remove(part, ec); // (on a full disk it would take the room the next try needs)
+        fail("cannot copy the executable to " + target.string() + ": " + why);
+    }
 #ifdef _WIN32
     for (const auto& entry : fs::directory_iterator(kSelf.parent_path())) {
         if (entry.is_regular_file() && entry.path().extension() == ".dll")
@@ -649,12 +669,7 @@ int install(const std::vector<std::string>& positional, bool launcher) {
     record_user_paths(folder);
 #endif
     install_icon(source.read_all("meta/iconTex.tga"), folder);
-#ifndef _WIN32
-    if (const int fd = ::open(folder.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
-        ::syncfs(fd); // (the renames too)
-        ::close(fd);
-    }
-#endif
+    sync(folder);
     {
         std::ofstream marker(folder / kMarker);
         marker << "TEKKEN TAG 2 Wii U EDITION (EU) v16\nrpx-sha256 " << cafe_program_info.rpx_sha256 << '\n';
@@ -684,6 +699,7 @@ int update(const std::vector<std::string>& positional) {
     if (!folder || !fs::exists(*folder / kMarker, ec)) fail("no complete install to update: run ttt2 --install first");
     machine_line("@folder " + folder->string());
     install_executable(*folder);
+    sync(*folder); // (ttt2-build records next what the program was built from)
     const uint64_t size = fs::file_size(*folder / kExecutable, ec);
     machine_progress(size, size);
     std::fprintf(stderr, "ttt2: updated the executable in %s\n", folder->string().c_str());

@@ -77,7 +77,7 @@ bool update_ready(const Facts& facts) {
     // from before the record are many.)
     if (facts.caps.windows && facts.game_built.empty()) return false;
     return facts.install.state == InstallState::kInstalled && !facts.this_build.empty() &&
-           facts.game_built != facts.this_build;
+           (facts.game_built != facts.this_build || facts.no_program);
 }
 
 std::string shown_build(const std::string& build) {

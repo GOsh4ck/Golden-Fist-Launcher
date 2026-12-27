@@ -633,6 +633,17 @@ void self_update() {
         CHECK(rig.opened.empty());
     }
     {
+        // Too little room beside the AppImage: said before the download, which is not started.
+        UpdateRig rig;
+        rig.files.room = 10;
+        rig.update.start(1);
+        rig.starter.pump();
+        CHECK(!rig.runner.last().ok);
+        CHECK_EQ(rig.runner.last().detail,
+                 std::string("/home/player needs 1 MB of free space for this: make room and try again."));
+        CHECK(rig.files.steps.empty() && rig.opened.empty());
+    }
+    {
         UpdateRig rig;
         rig.says = "Golden Fist Launcher 0.8.5";
         rig.update.start(1);
@@ -1951,6 +1962,15 @@ void update_all(const fs::path& golden, const fs::path& scratch) {
         CHECK_EQ(v.game.update[0].text,
                  display_name(h.model.facts(), "josie") + " gets the newest pack, made from your own Tekken 7.");
         CHECK_EQ(all->describe.explain, std::string("One part to bring up to date:"));
+    }});
+    // The game's program is gone: the game is built again, its record says this launcher's or not.
+    replay(installed, Caps::linux_caps(), scratch / "p1-gone", {0, [](Harness& h) {
+        Facts f = h.model.facts();
+        CHECK(!f.no_program && !update_ready(f));
+        f.no_program = true;
+        CHECK(update_ready(f) && update_plan(f).game && older_game(f).empty());
+        f.install.state = InstallState::kNone;
+        CHECK(!update_ready(f));
     }});
     current = "update plan: the game program and the fighters";
     replay(fixture(golden, "update-ready"), Caps::linux_caps(), scratch / "p2", {0, [](Harness& h) {

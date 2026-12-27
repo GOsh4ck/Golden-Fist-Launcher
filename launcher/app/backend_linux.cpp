@@ -99,6 +99,7 @@ void LinuxEnvironment::look(model::Facts& facts) {
     facts.install = find_install(places_);
     const bool installed = facts.install.state == InstallState::kInstalled;
     facts.game_built = installed ? built_version(facts.install.folder) : std::string();
+    facts.no_program = installed && !has_program(facts.install.folder);
     facts.icon = installed && there(facts.install.folder / "icon.png");
     if (!facts.game_started_here) facts.game_running = game_runs(facts);
     if (facts.caps.fsr4_get) {

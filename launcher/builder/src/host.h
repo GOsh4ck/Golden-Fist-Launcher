@@ -44,6 +44,7 @@ bool load_acquire_pc();
 unsigned processors(); // the ones this process may run on
 uint64_t memory_available(); // MemAvailable, in bytes
 uint64_t free_space(std::filesystem::path folder); // of the nearest existing folder
+std::string cannot_write(const std::filesystem::path& folder); // why not (the nearest existing folder), or empty
 // Whether the two folders (or their nearest existing parents) are on one
 // file system, so that what is in one takes the other's free space too.
 bool same_file_system(const std::filesystem::path& a, const std::filesystem::path& b);

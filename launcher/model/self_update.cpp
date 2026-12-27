@@ -141,6 +141,12 @@ void SelfUpdate::answered(int code, const std::string& out, const std::string& e
 void SelfUpdate::download(double now) {
     file_ = update_file(*config_.appimage);
     files_.remove(file_); // (one stopped half-way)
+    const fs::path folder = config_.appimage->parent_path();
+    if (const auto free = files_.free_space(folder); free && *free < release_.size) {
+        return failed(tr("task.update_failed", "Update failed"),
+                      tr("worker.file_no_room", "{folder} needs {size} of free space for this: make room and try again.",
+                         {{"folder", path_utf8(folder)}, {"size", std::to_string(release_.size / 1'000'000 + 1) + " MB"}}));
+    }
     runner_.set_title(tr("self.updating_to", "Updating the launcher to {version}", {{"version", release_.version}}));
     runner_.step(tr("self.downloading", "Downloading version {version}", {{"version", release_.version}}));
     state_ = State::kDownloading;

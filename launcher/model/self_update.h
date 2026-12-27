@@ -19,6 +19,7 @@ struct UpdateFiles {
     virtual std::string cannot_replace(const fs::path& appimage) = 0;
     virtual std::optional<Downloader> find_downloader() = 0;
     virtual std::optional<uint64_t> size(const fs::path& file) = 0;
+    virtual std::optional<uint64_t> free_space(const fs::path& folder) = 0;
     virtual std::string sha256(const fs::path& file) = 0; // lowercase hex, empty when it cannot be read
     virtual bool is_appimage(const fs::path& file) = 0;
     virtual std::string make_executable(const fs::path& file, const fs::path& appimage) = 0;
@@ -34,6 +35,7 @@ struct RealUpdateFiles : UpdateFiles {
     std::string cannot_replace(const fs::path& appimage) override { return launcher::cannot_replace(appimage); }
     std::optional<Downloader> find_downloader() override { return launcher::find_downloader(); }
     std::optional<uint64_t> size(const fs::path& file) override;
+    std::optional<uint64_t> free_space(const fs::path& folder) override;
     bool is_appimage(const fs::path& file) override { return launcher::is_appimage(file); }
     std::string make_executable(const fs::path& file, const fs::path& appimage) override {
         return launcher::make_executable(file, appimage);

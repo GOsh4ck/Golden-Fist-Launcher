@@ -815,6 +815,12 @@ void test_paths(const fs::path& root) {
     check(kit_version(root / "kit") == "0.3.0-abc1234" && kit_version(root / "nokit").empty(), "kit version");
     write(games / "done/.ttt2-build", "compiler clang++ 21\nkit 0.2.0-0000000\n");
     check(built_version(games / "done") == "0.2.0-0000000" && built_version(games / "new").empty(), "built version");
+    check(!has_program(games / "done"), "program: none");
+    write(games / "done" / kProgramName, "");
+    check(!has_program(games / "done"), "program: empty");
+    write(games / "done" / kProgramName, "x");
+    check(has_program(games / "done"), "program: there");
+    fs::remove(games / "done" / kProgramName);
     check(find_in_path("sh").has_value() && !find_in_path("no-such-program-ttt2").has_value(), "find in PATH");
 }
 

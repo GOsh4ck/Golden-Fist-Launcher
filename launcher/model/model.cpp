@@ -601,6 +601,7 @@ void LauncherModel::part_ended(const TaskResult& r) {
         c.results.push_back(tr("model.result_game", "the game program"));
         // (Built: the game is this launcher's now, also before Windows' state says so.)
         facts_.game_built = facts_.this_build;
+        facts_.no_program = false;
     } else {
         const size_t n = runner_.spec().names.size();
         c.results.push_back(n == 1 ? display_name(facts_, runner_.spec().names[0])
