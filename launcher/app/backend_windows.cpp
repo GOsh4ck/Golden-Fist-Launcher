@@ -121,6 +121,7 @@ model::Facts windows_start_facts(const WindowsFiles& files, const fs::path& chos
     f.program_in_exe = files.release;
     // (The Windows setup gets its own build tools: Update builds the game again with the worker's upgrade.)
     f.builder = true;
+    f.processor_lacks = missing_cpu_features();
     f.chosen_game = chosen_game;
     f.custom_releases = std::getenv("TTT2_LAUNCHER_RELEASES") != nullptr;
     f.custom_github = std::getenv("TTT2_LAUNCHER_GITHUB") != nullptr;

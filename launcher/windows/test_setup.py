@@ -203,6 +203,46 @@ class Fsr4Files(unittest.TestCase):
                 task(settings,mock.Mock())
             tools.assert_called_once();fsr4.assert_called_once_with(settings)
 
+class Kernel:
+    """kernel32's two answers about the processor."""
+    def __init__(self,registers,avx2):self.registers,self.avx2=registers,avx2
+    def GetEnabledXStateFeatures(self):return self.registers
+    def IsProcessorFeaturePresent(self,feature):return int(self.avx2 and feature==40)
+
+class Processor(unittest.TestCase):
+    """A processor the game is not built for is named before anything is downloaded or built (#185: the build ran to its
+    end and its checks stopped with an illegal instruction)."""
+    def test_what_windows_says(self):
+        from setup_game import processor_lacks
+        self.assertEqual(processor_lacks(Kernel(7,True),26100),'')
+        self.assertEqual(processor_lacks(Kernel(0xe7,True),19045),'')
+        self.assertEqual(processor_lacks(Kernel(7,False),19045),'AVX2')
+        self.assertEqual(processor_lacks(Kernel(3,False),19045),'AVX')
+        self.assertEqual(processor_lacks(Kernel(0,True),26100),'AVX')      # (AVX switched off)
+        # (Windows before 10 2004 has no answer about AVX2: not taken for a no)
+        self.assertEqual(processor_lacks(Kernel(7,False),17763),'')
+    def test_this_pc(self):
+        # (none where Windows is not asked; the PCs of the checks can run the game)
+        from setup_game import processor_lacks, validate_processor
+        self.assertEqual(processor_lacks(),'')
+        validate_processor()
+    def test_every_build_is_refused_before_it_starts(self):
+        import setup_game
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup);root=Path(temp.name)
+        for task in (setup_game.setup,setup_game.upgrade,setup_game.build_game):
+            settings=mock.Mock();settings.root=root;settings.build=root/'build-windows-tools'
+            settings.values={'source':str(root),'title':'','install':str(root/'install'),'tools':''}
+            run=mock.Mock()
+            with mock.patch('setup_game.processor_lacks',return_value='AVX2'), mock.patch('setup_game.download') as got, \
+                 mock.patch('builtins.print'), self.assertRaises(ValueError) as refused:
+                task(settings,run)
+            self.assertEqual(str(refused.exception),
+                             'Processor: Lacks AVX2: the game program needs an x86-64-v3 processor (Intel Haswell, AMD '
+                             'Excavator or newer). If this PC has one, a virtual machine or a setting hides what it can '
+                             'do.')
+            run.assert_not_called();got.assert_not_called()
+        self.assertEqual(list(root.iterdir()),[])
+
 class Dlss5(unittest.TestCase):
     """Settings > Display's Get Neural Rendering: the tools and libraries Set Up Game prepared, or that they are missing; the
     player's DLL and the data folder handed on, what refuses it said (ttt2char/dlss5.py has the rest:

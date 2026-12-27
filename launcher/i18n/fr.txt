@@ -1096,6 +1096,7 @@ preflight.game_stopped_lines = Le jeu s'est arrêté sur une erreur (code de sor
 preflight.in_folder = dans {path}
 preflight.no_game = {path} n'existe pas
 preflight.processor = Processeur
+preflight.processor_hidden = Si ce PC en a un, une machine virtuelle ou un réglage cache ce qu'il sait faire.
 preflight.processor_lacks = Il manque {features} : le programme du jeu nécessite un processeur x86-64-v3 (Intel Haswell, AMD Excavator ou plus récent)
 preflight.processor_lacks_more = Il manque {features} et d'autres : le programme du jeu nécessite un processeur x86-64-v3 (Intel Haswell, AMD Excavator ou plus récent)
 preflight.processor_ok = A ce pour quoi le programme du jeu est compilé (x86-64-v3)

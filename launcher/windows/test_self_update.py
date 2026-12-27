@@ -348,6 +348,7 @@ class Files(unittest.TestCase):
         for name, program in [('launcher/app/app.cpp', True), ('launcher/ui/fonts/Barlow/Barlow-Bold.ttf', True),
                               ('cmake/LauncherSDL.cmake', True), ('launcher/windows/launcher.manifest', True),
                               ('launcher/builder/CMakeLists.txt', True), ('runtime/src/host/display_settings.cpp', True),
+                              ('runtime/src/host/x86_features.h', True),
                               ('dependencies.launcher.lock.json', True), ('launcher/windows/query.py', False),
                               ('launcher/windows/main.py', False), (self_update.BUILD_COMMIT, False),
                               ('launcher/builder/kit.cpp', False), ('launcher/app/tests/e2e.sh', False),

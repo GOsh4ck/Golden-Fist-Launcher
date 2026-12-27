@@ -1096,6 +1096,7 @@ preflight.game_stopped_lines = El juego se detuvo con un error (código de salid
 preflight.in_folder = en {path}
 preflight.no_game = {path} no existe
 preflight.processor = Procesador
+preflight.processor_hidden = Si este PC tiene uno, una máquina virtual o un ajuste oculta lo que puede hacer.
 preflight.processor_lacks = Le falta {features}: el programa del juego necesita un procesador x86-64-v3 (Intel Haswell, AMD Excavator o posterior)
 preflight.processor_lacks_more = Le falta {features} y más: el programa del juego necesita un procesador x86-64-v3 (Intel Haswell, AMD Excavator o posterior)
 preflight.processor_ok = Tiene lo que necesita el programa del juego (x86-64-v3)

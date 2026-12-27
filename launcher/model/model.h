@@ -354,6 +354,8 @@ private:
     std::vector<Effect> remove_made_confirmed(double now);
     void refuse(const std::string& title, const std::string& why, double now);
     void start_task(TaskSpec spec, double now);
+    // The refusal of a task (its title) that this PC's processor cannot do (Facts::processor_lacks); false: it can.
+    bool processor_refused(const std::string& task, double now);
     void start_import(const std::vector<std::string>& names, double now);
     void start_remove(const std::vector<std::string>& names, double now);
     // Remove of one character asks first (dialog "remove": Keep focused, or Remove); what refuses a remove refuses

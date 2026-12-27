@@ -81,6 +81,19 @@ const char* worker_action(TaskKind kind) {
 
 namespace {
 
+// The tasks that build the game program or run it, which its processor must be able to.
+bool needs_processor(TaskKind kind) {
+    switch (kind) {
+    case TaskKind::kSetup:
+    case TaskKind::kBuild:
+    case TaskKind::kInstallSource:
+    case TaskKind::kUpdateInstalled:
+    case TaskKind::kUpdate:
+    case TaskKind::kShaders: return true;
+    default: return false;
+    }
+}
+
 // The installed game is the one this launcher builds: it knows what this launcher asks it.
 bool same_build(const Facts& facts) {
     return facts.install.state == InstallState::kInstalled && !facts.this_build.empty() &&
@@ -949,12 +962,22 @@ void LauncherModel::refuse(const std::string& title, const std::string& why, dou
 
 void LauncherModel::start_task(TaskSpec spec, double now) {
     if (runner_.running() || before_) return refuse(tr("common.task_running", "Another task is running"), tr("common.wait", "Wait for it to end."), now);
+    if (needs_processor(spec.kind) && processor_refused(spec.title, now)) return;
     if (parts_.read_check && parts_.read_save) {
         before_ = Before{std::move(spec), 0, false};
         return before_next(now);
     }
     runner_.start(std::move(spec), now);
     sync();
+}
+
+// Windows, on a processor the game program is not built for: said before anything is downloaded or built. (The build
+// runs to its end on such a PC, and its checks then stop with an illegal instruction.)
+bool LauncherModel::processor_refused(const std::string& task, double now) {
+    const std::string why = processor_refusal(facts_.processor_lacks);
+    if (why.empty()) return false;
+    refuse(tr("model.not_started", "{task}: not started", {{"task", task}}), why, now);
+    return true;
 }
 
 // Windows: the next step before the task, or the task.
@@ -1789,7 +1812,7 @@ std::vector<Effect> LauncherModel::activate(const std::string& id, double now) {
             refuse(tr("common.task_running", "Another task is running"), tr("game.wait_install", "Wait for it to end, then install."), now);
         else if (!facts_.caps.setup_game && !facts_.builder) {
             refuse(tr("model.cannot_install", "Cannot install"), tr("game.builder_missing", "The game builder is missing from this launcher."), now);
-        } else
+        } else if (!processor_refused(tr("model.setting_up", "Setting up the game"), now)) // (before the archive is asked for)
             effects.push_back({Effect::Kind::kChooseGame, {}, {}, {}, {}});
     } else if (id == "resume") {
         if (task)

@@ -787,6 +787,13 @@ void preflight() {
     CHECK(checks[3].detail.ends_with("needed (the game): make room on that disk, or choose a folder on another"));
     CHECK_EQ(checks[4].title, std::string("Free space for building"));
 
+    CHECK(processor_refusal({}).empty());
+    CHECK_EQ(processor_refusal({"AVX2"}),
+             std::string("Processor: Lacks AVX2: the game program needs an x86-64-v3 processor (Intel Haswell, AMD "
+                         "Excavator or newer). If this PC has one, a virtual machine or a setting hides what it can do."));
+    CHECK(processor_refusal({"AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE"})
+              .starts_with("Processor: Lacks AVX2, BMI1, BMI2, F16C, FMA, LZCNT and more: the game program needs"));
+
     const std::string stopped = stopped_text(139, "one\ntwo\nSegmentation fault\n", "/home/player/game.log", true);
     CHECK(stopped.starts_with("The game stopped with an error (exit code 139). Its last lines:\n"));
     CHECK(stopped.ends_with("\nAll it wrote is in /home/player/game.log."));
@@ -1806,6 +1813,52 @@ void windows_before(const fs::path& scratch) {
     settle();
     CHECK(queries.size() == 1 && queries[0] == "save-settings");
     CHECK_EQ(model.task().view().title, std::string("Setting up the game: not started"));
+
+    // A processor the game is not built for: refused before the archive is asked for and before anything starts,
+    // whatever builds or runs the game program; what does neither goes on.
+    current = "Windows: a processor without x86-64-v3";
+    save_code.clear();
+    {
+        Facts old = f;
+        old.processor_lacks = {"AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE"};
+        old.builder = true;
+        old.install.state = InstallState::kInstalled;
+        old.install.folder = "/w/Games/TTT2";
+        LauncherModel on_old(old, parts);
+        const auto refused = [&](const std::string& title) {
+            for (int i = 0; i < 50; ++i) {
+                starter.pump();
+                on_old.tick(now += 0.05);
+            }
+            CHECK(queries.empty());
+            CHECK(!on_old.task().running());
+            CHECK_EQ(on_old.task().view().title, title);
+            CHECK(on_old.task().view().detail.find("Lacks AVX2, BMI1, BMI2") != std::string::npos);
+        };
+        queries.clear();
+        for (const char* id : {"setup", "more:setup-again"}) {
+            CHECK(on_old.activate(id, now).empty()); // (no archive to choose)
+            refused("Setting up the game: not started");
+        }
+        on_old.chosen_game("/w/Downloads/TTT2.wua", now); // (opened with the launcher)
+        on_old.chosen_folder("/w/Games/TTT2", now);
+        on_old.activate("setup-confirm", now);
+        refused("Setting up the game: not started");
+        on_old.activate("more:build", now);
+        refused("Building the game: not started");
+        on_old.activate("more:install", now);
+        refused("Installing the game: not started");
+        on_old.activate("more:update", now);
+        refused("Updating the installed game: not started");
+        on_old.activate("update", now);
+        refused("Updating the game program: not started");
+        on_old.activate("update-launcher", now);
+        for (int i = 0; i < 50; ++i) {
+            starter.pump();
+            on_old.tick(now += 0.05);
+        }
+        CHECK(!queries.empty() && queries[0] == "launcher");
+    }
 
     current = "Windows: every check's sentence";
     for (const char* code : {"inputs", "tools_folder", "installer_letters", "tools_letters", "project_length",

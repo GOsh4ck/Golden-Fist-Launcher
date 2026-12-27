@@ -291,6 +291,9 @@ struct Facts {
     // The pieces (Linux: find_kit/find_importer/find_python; Windows: the files folder's).
     fs::path kit, importer, python;
     bool builder = false;     // <kit>/bin/ttt2-build exists (Linux) / the build tools can be made (Windows: true)
+    // Windows: what the game program needs and this PC's processor lacks (missing_cpu_features): no task that builds
+    // or runs the program starts. (Linux: the preflight's check, and ttt2-build's own.)
+    std::vector<std::string> processor_lacks;
     std::string this_build;   // kit_version ("0.8.0-1cab8c68f39b"); Windows: files_id in that form
     std::string build_commit; // this build's commit, empty when not known
 

@@ -43,6 +43,11 @@ std::vector<Check> run_checks(const fs::path& game, const fs::path& folder, cons
                               Processor processor = kProcessor);
 // The first check that fails, as "<title>: <detail>" (the install test action's answer); empty when none.
 std::string failed_check(const std::vector<Check>& checks);
+// The processor's check alone: `missing` is what it lacks (missing_cpu_features).
+Check processor_check(const std::vector<std::string>& missing, Processor processor = kProcessor);
+// Windows, which has no list of checks: why the game cannot be built or run on this PC, as failed_check words it, and
+// what else hides a feature from Windows; empty when the processor has all of them.
+std::string processor_refusal(const std::vector<std::string>& missing);
 
 // The game stopped with an error: the code, its last lines (from the end of its log) and where all it wrote is.
 std::string stopped_text(int code, const std::string& log_end, const fs::path& log, bool log_there);
