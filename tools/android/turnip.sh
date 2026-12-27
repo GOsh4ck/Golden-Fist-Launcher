@@ -4,7 +4,8 @@
 # their own driver lacks what the renderer needs (Vulkan 1.3, BC textures, ...): the program takes it from
 # TTT2_VULKAN_DRIVER=<path of libvulkan_freedreno.so> (runtime/src/gpu/vulkan/loader.cpp); an app hands it over
 # through libadrenotools. Mesa is MIT-licensed (its docs/license.rst): the library may ship with an app; it is never
-# put in this repository.
+# put in this repository. One change of ours goes into it: turnip-linear-buffers.patch, beside this script (the picture
+# on the Snapdragon 8 Elite's phones; what it does and until when: its head).
 #
 # usage: tools/android/turnip.sh WORK
 #   WORK  folder for the download, the build and the result: WORK/libvulkan_freedreno.so (outside the repository),
@@ -12,8 +13,9 @@
 #         use, libadrenotools' custom drivers: meta.json + the library in a .zip): WORK/turnip-mesa-VERSION.zip
 # Environment: ANDROID_NDK_HOME (default: $ANDROID_HOME/ndk/30.0.16248370), JOBS (default: the processors);
 # MESA_VERSION and MESA_SHA256 together: another Mesa release than the pinned one (its archive's SHA-256, from its
-# release announcement; check its .sig too), e.g. a newer Turnip to install as a custom driver.
-# Needs on the PC: meson, ninja, Python 3 with mako and PyYAML, bison, flex.
+# release announcement; check its .sig too), e.g. a newer Turnip to install as a custom driver. One our change does not
+# fit is built without it, and the script says so.
+# Needs on the PC: meson, ninja, Python 3 with mako and PyYAML, bison, flex, patch.
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ "${1:-}" = --help ]; then
@@ -21,11 +23,12 @@ if [ $# -lt 1 ] || [ "${1:-}" = --help ]; then
     exit 2
 fi
 work=$(mkdir -p "$1" && cd "$1" && pwd)
+change=$(cd "$(dirname "$0")" && pwd)/turnip-linear-buffers.patch
 
 ndk_version=30.0.16248370
 ndk=${ANDROID_NDK_HOME:-${ANDROID_HOME:-}/ndk/$ndk_version}
 [ -f "$ndk/build/cmake/android.toolchain.cmake" ] || { echo "no NDK at '$ndk' (set ANDROID_NDK_HOME)" >&2; exit 1; }
-for tool in meson ninja bison flex python3; do
+for tool in meson ninja bison flex patch python3; do
     command -v "$tool" >/dev/null || { echo "$tool is needed (see --help)" >&2; exit 1; }
 done
 python3 -c 'import mako, yaml' 2>/dev/null || { echo "Python's mako and yaml (PyYAML) are needed" >&2; exit 1; }
@@ -61,10 +64,20 @@ if [ ! -f "$archive" ] || ! echo "$sha  $archive" | sha256sum -c --status; then
     fi
     mv "$archive.part" "$archive"
 fi
-if [ ! -f "$source/.unpacked" ]; then
-    rm -rf "$source" && mkdir -p "$source"
+# (Unpacked and built anew when our change is another than the one in it.)
+unpacked=$(sha256sum < "$change" | cut -d' ' -f1)
+if [ "$(cat "$source/.unpacked" 2>/dev/null)" != "$unpacked" ]; then
+    rm -rf "$source" "$build" && mkdir -p "$source"
     tar -xf "$archive" -C "$source" --strip-components=1
-    touch "$source/.unpacked"
+    if patch -d "$source" -p1 --fuzz=0 --dry-run --silent < "$change" >/dev/null; then
+        patch -d "$source" -p1 --fuzz=0 < "$change" >&2
+    elif [ -n "${MESA_VERSION:-}" ]; then
+        echo "== $(basename "$change") does not fit Mesa $version: built without it" >&2
+    else
+        echo "error: $(basename "$change") does not fit Mesa $version" >&2
+        exit 1
+    fi
+    echo "$unpacked" > "$source/.unpacked"
 fi
 
 # Meson's description of the NDK's compilers for ARM64 Android.

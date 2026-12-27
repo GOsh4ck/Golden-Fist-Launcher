@@ -352,7 +352,16 @@ attachment formats and blend state.
   (SHA-256 checked) with the NDK, without Mesa's android-strict filter
   (it hides VK_EXT_map_memory_placed: with it Turnip maps guest memory in
   place itself, no way around at all on the Adreno 618, as fast as the
-  moved mapping); nothing of Mesa is in the repository.
+  moved mapping); of Mesa only the lines around our one change to it are
+  in the repository (`tools/android/turnip-linear-buffers.patch`). On
+  Android the phone's allocator decides how a swapchain image lies in
+  memory, and Mesa reads that out of Qualcomm's private buffer handle,
+  which it knows by a word the Snapdragon 8 Elite's allocator, by reports to
+  Mesa, no longer writes. Turnip then drew tiled and compressed (UBWC) into a buffer of
+  plain rows: a black screen with thin repeating bands on the Adreno 830
+  (issue #178). With the change, a buffer Mesa knows nothing about that is
+  too small for the compressed layout is taken as the plain rows it holds;
+  phones whose handles have the word are not touched.
   When no GPU qualifies on Android the program says, for each, what its
   driver lacks of 1.2 and 1.3 and, on an Adreno GPU with its own
   driver, that Turnip would run the game. The player can also install
