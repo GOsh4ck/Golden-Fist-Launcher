@@ -3712,7 +3712,14 @@ Game builds the project itself with a pinned LLVM-MinGW,
   a folder that works wherever it lies, since Clang looks for its sysroot and
   C++ library from its own place, and that holds no links (`clang++` and
   `ld.lld` are scripts that start `llvm` as these), for a `.tar.gz` unpacked
-  on exFAT. `tools/linux/kit.sh` builds SDL 3 (with the
+  on exFAT. That Clang is built twice, as distributions and LLVM build theirs:
+  a first one with counters compiles files of the form cafe-recomp writes
+  (`tools/linux/training.py` makes them up: random functions, nothing of the
+  game's, so GitHub can do it too), and the second is optimised for those
+  counts (PGO) and as one whole (ThinLTO). It is still for any x86-64 or ARM64
+  processor, and only how fast it compiles changes. One made for another kind
+  of processor than the PC's goes without the counts.
+  `tools/linux/kit.sh` builds SDL 3 (with the
   launcher's options), shaderc, OpenSSL, zstd and zlib as archives with it,
   then `ttt2_kit` with `TTT2_LINUX_KIT` and `cmake/toolchain-linux-kit.cmake`.
   Its `kit.ini` names the compiler (`compiler`) and no `libraries`: the game

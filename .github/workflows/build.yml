@@ -54,7 +54,7 @@ jobs:
           ctest --test-dir build-launcher -L launcher --output-on-failure --timeout 180 --parallel 4
   linux-compiler:
     # The compiler the AppImage carries (tools/linux/toolchain.sh), for both processors: kept under what it is built
-    # from (--key), where the two jobs that make AppImages take it. Building takes an hour or more, and happens only
+    # from (--key), where the two jobs that make AppImages take it. Building takes hours (Clang twice), and happens only
     # when that changes or GitHub has thrown the kept one away (after 90 days).
     name: The AppImage's compiler (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -80,7 +80,7 @@ jobs:
         if: steps.kept.outputs.found != 'true'
         run: |
           if command -v pacman; then pacman -Syu --noconfirm --needed git cmake ninja clang lld llvm python curl
-          else dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang lld llvm python3 curl xz tar; fi
+          else dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang compiler-rt lld llvm python3 curl xz tar; fi
       - name: Clang and LLD (tools/linux/toolchain.sh)
         if: steps.kept.outputs.found != 'true'
         run: tools/linux/toolchain.sh ${{ matrix.arch }} kit-work/deps kit-work/toolchain
