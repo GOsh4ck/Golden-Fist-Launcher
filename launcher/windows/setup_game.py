@@ -398,6 +398,38 @@ def _validate_plain_letters(settings):
                                                        '{path}', what=what, letters=letters, path=path))
 
 
+AVX_REGISTERS = 1 << 2      # (XSTATE_MASK_AVX)
+HAS_AVX2 = 40               # (PF_AVX2_INSTRUCTIONS_AVAILABLE)
+KNOWS_AVX2 = 19041          # Windows 10 2004: an older one answers no whatever the processor has
+
+
+def processor_lacks(kernel=None, build=0):
+    """What Windows says this PC's processor lacks of x86-64-v3, which the game's code is compiled for: 'AVX' (also
+    when Windows does not keep its registers), 'AVX2', or '' (nothing it can tell). The launcher's program asks the
+    processor itself, for every feature (runtime/src/host/x86_features.h); this is for the tasks started without it,
+    and for the project ZIP before its launcher is built. `kernel`, `build`: kernel32 and Windows' build (tests)."""
+    if kernel is None:
+        if os.name != 'nt': return ''
+        import ctypes
+        kernel, build = ctypes.WinDLL('kernel32'), sys.getwindowsversion().build
+        kernel.GetEnabledXStateFeatures.restype = ctypes.c_uint64
+    if not kernel.GetEnabledXStateFeatures() & AVX_REGISTERS: return 'AVX'
+    if build >= KNOWS_AVX2 and not kernel.IsProcessorFeaturePresent(HAS_AVX2): return 'AVX2'
+    return ''
+
+
+def validate_processor():
+    """Before anything is downloaded or built: a processor the game is not built for is named, as the launcher does
+    (launcher/model/preflight.cpp processor_refusal). The game built there only stops with an illegal instruction."""
+    lacks = processor_lacks()
+    if not lacks: return
+    raise ValueError('%s. %s' % (
+        tr('common.title_detail', '{title}: {detail}', title=tr('preflight.processor', 'Processor'),
+           detail=tr('preflight.processor_lacks', 'Lacks {features}: the game program needs an x86-64-v3 processor '
+                                                  '(Intel Haswell, AMD Excavator or newer)', features=lacks)),
+        tr('preflight.processor_hidden', 'If this PC has one, a virtual machine or a setting hides what it can do.')))
+
+
 def validate_build_paths(settings):
     """What the Windows build tools need of the project and tools folders (also the new launcher's build from a
     project ZIP: build_launcher.py, before it downloads anything)."""
@@ -450,6 +482,7 @@ def upgrade(settings, run):
 
 def build_game(settings, run):
     """Everything up to the built game: the tools, the libraries, the code from the player's RPX."""
+    validate_processor()
     validate_setup_paths(settings)
     if os.name == 'nt': vulkan_check.check()
     print('@step tools ' + tr('setup.tools_ready', 'Getting the missing Windows tools ready'), flush=True)

@@ -8,6 +8,37 @@
 
 namespace launcher::model {
 
+Check processor_check(const std::vector<std::string>& missing, Processor kind) {
+    const std::string title = tr("preflight.processor", "Processor");
+    if (missing.empty()) {
+        return {true, title,
+                kind == Processor::aarch64
+                    ? tr("preflight.processor_ok_arm64", "Has what the game program is built for (64-bit ARM)")
+                    : tr("preflight.processor_ok", "Has what the game program is built for (x86-64-v3)"),
+                {}};
+    }
+    std::string names;
+    for (size_t i = 0; i < missing.size() && i < 6; ++i) names += (i ? ", " : "") + missing[i];
+    return {false, title,
+            missing.size() > 6
+                ? tr("preflight.processor_lacks_more",
+                     "Lacks {features} and more: the game program needs an x86-64-v3 processor (Intel "
+                     "Haswell, AMD Excavator or newer)",
+                     {{"features", names}})
+                : tr("preflight.processor_lacks",
+                     "Lacks {features}: the game program needs an x86-64-v3 processor (Intel Haswell, AMD "
+                     "Excavator or newer)",
+                     {{"features", names}}),
+            {}};
+}
+
+std::string processor_refusal(const std::vector<std::string>& missing) {
+    if (missing.empty()) return {};
+    return failed_check({processor_check(missing)}) + ". " +
+           tr("preflight.processor_hidden",
+              "If this PC has one, a virtual machine or a setting hides what it can do.");
+}
+
 std::vector<Check> run_checks(const fs::path& game, const fs::path& folder, const fs::path& work, Probe& probe,
                               Processor processor_kind) {
     std::vector<Check> checks;
@@ -17,30 +48,7 @@ std::vector<Check> run_checks(const fs::path& game, const fs::path& folder, cons
     else
         checks.push_back({false, game_title, tr("preflight.no_game", "{path} does not exist", {{"path", path_utf8(game)}}), {}});
 
-    const auto missing = probe.missing_cpu_features();
-    const std::string processor = tr("preflight.processor", "Processor");
-    if (missing.empty()) {
-        checks.push_back({true, processor,
-                          processor_kind == Processor::aarch64
-                              ? tr("preflight.processor_ok_arm64",
-                                   "Has what the game program is built for (64-bit ARM)")
-                              : tr("preflight.processor_ok", "Has what the game program is built for (x86-64-v3)"),
-                          {}});
-    } else {
-        std::string names;
-        for (size_t i = 0; i < missing.size() && i < 6; ++i) names += (i ? ", " : "") + missing[i];
-        checks.push_back({false, processor,
-                          missing.size() > 6
-                              ? tr("preflight.processor_lacks_more",
-                                   "Lacks {features} and more: the game program needs an x86-64-v3 processor (Intel "
-                                   "Haswell, AMD Excavator or newer)",
-                                   {{"features", names}})
-                              : tr("preflight.processor_lacks",
-                                   "Lacks {features}: the game program needs an x86-64-v3 processor (Intel Haswell, AMD "
-                                   "Excavator or newer)",
-                                   {{"features", names}}),
-                          {}});
-    }
+    checks.push_back(processor_check(probe.missing_cpu_features(), processor_kind));
 
     std::string why;
     const std::string compiler_title = tr("preflight.compiler", "C++ compiler");

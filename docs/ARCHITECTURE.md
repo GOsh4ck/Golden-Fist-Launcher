@@ -3887,6 +3887,19 @@ Game builds the project itself with a pinned LLVM-MinGW,
   Fist Launcher.cmd`, old test builds) `main.py` builds the launcher with the
   compiler Set Up Game uses, into `%LOCALAPPDATA%\TTT2Ultimate\launcher-build`
   when its inputs changed, and starts it (`build_launcher.py`).
+- **The processor on Windows**: the launcher asks it once as it starts (cpuid,
+  and XCR0 for whether Windows keeps AVX's registers;
+  `runtime/src/host/x86_features.h`, whose table of x86-64-v3's features Linux's
+  check reads `/proc/cpuinfo` by too) and refuses, naming what is missing, every
+  task that builds or runs the game program (`LauncherModel::processor_refused`),
+  Set Up before it asks for the archive. A build there runs to its end, and
+  then its checks stop with an illegal instruction (#185). A worker started
+  without the launcher, and the project ZIP before its launcher's tools are
+  downloaded, ask Windows instead (`setup_game.validate_processor`:
+  `GetEnabledXStateFeatures`, and `IsProcessorFeaturePresent` for AVX2, which
+  answers no on Windows before 10 2004 whatever the processor has and is not
+  asked there). The game program asks the processor itself first thing in
+  `main`, on every x86-64 system: it may have been built on another PC.
 - **What launchers up to 0.8.0 rely on** when they update to a newer one, so
   it stays: a release tagged `v<version>` with one `x86_64` `.AppImage` and one
   `x86_64` `.exe` (they pass over the `aarch64` `.AppImage` beside them; an

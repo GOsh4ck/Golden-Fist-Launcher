@@ -23,7 +23,7 @@ namespace fs = std::filesystem;
 // their usual names. All of them when there are no x86 flags at all. None on
 // ARM64: the game program is compiled for any 64-bit ARM processor.
 std::vector<std::string> missing_cpu_features(std::string_view cpuinfo, Processor processor = kProcessor);
-std::vector<std::string> missing_cpu_features(); // this PC's
+std::vector<std::string> missing_cpu_features(); // this PC's (Windows: as the processor itself answers)
 
 struct Compiler {
     fs::path path;

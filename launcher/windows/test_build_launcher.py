@@ -173,6 +173,12 @@ class Folders(Project):
             with self.assertRaisesRegex(bl.BuildError, 'built in has letters the Windows build tools cannot read'):
                 bl.prepare(settings.root, settings, Report(), FakeRun(), home=Path('C:/Users/Jos\u00e9/b'))
 
+    def test_a_processor_the_game_is_not_built_for_stops_before_the_downloads(self):
+        with mock.patch('build_launcher.players_tools', side_effect=AssertionError('downloaded')), \
+             mock.patch('setup_game.processor_lacks', return_value='AVX2'):
+            with self.assertRaisesRegex(ValueError, 'Lacks AVX2: the game program needs an x86-64-v3 processor'):
+                bl.prepare(self.root, self.settings, Report(), FakeRun(), home=self.home)
+
     def test_install_paths_do_not_stop_the_launcher_build(self):
         # (Only Set Up Game gives them to the game's installer.)
         self.settings.values['install'] = 'C:/Spiele/\u0416'

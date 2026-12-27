@@ -6,6 +6,7 @@
 #include "display.h"
 #include "game_ini.h"
 #include "host/game_settings.h"
+#include "host/x86_features.h"
 #include "json.h"
 #include "paths.h"
 #include "protocol.h"
@@ -849,6 +850,24 @@ void test_system() {
     check(missing_cpu_features("Features : fp asimd\n", Processor::aarch64).empty() &&
               missing_cpu_features("", Processor::aarch64).empty(),
           "cpu: ARM64 lacks nothing");
+
+    // As the processor answers (Windows, and the game program as it starts): the words of cpuid and XCR0.
+    using cafe::host::x86::Answers;
+    const auto lacks = [](const Answers& answers) {
+        std::string names;
+        for (const std::string& name : cafe::host::x86::missing_v3(answers)) names += (names.empty() ? "" : " ") + name;
+        return names;
+    };
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 7}).empty(), "cpuid: Haswell has x86-64-v3");
+    check(lacks({0x7ed8320b, 0x000001a9, 0x2fabbfff, 7}).empty(), "cpuid: Excavator has x86-64-v3");
+    check(lacks({0x1fbee3ff, 0, 1, 7}) == "AVX2 BMI1 BMI2 F16C FMA LZCNT MOVBE", "cpuid: Sandy Bridge");
+    check(lacks({0x029ee3ff, 0, 1, 0}) == "AVX AVX2 BMI1 BMI2 F16C FMA LZCNT MOVBE XSAVE", "cpuid: Westmere");
+    // (AVX switched off in the OS, or not passed on by a virtual machine: the features are there, their registers
+    // are not.)
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 0}) == "AVX AVX2 F16C FMA", "cpuid: no AVX registers");
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 3}) == "AVX AVX2 F16C FMA", "cpuid: the XMM registers alone");
+    check(lacks({0x7ffafbff, 0x0000278b, 0x00000021, 7}) == "AVX2", "cpuid: AVX2 alone hidden");
+    check(cafe::host::x86::missing_v3({}).size() == 16, "cpuid: no answers");
 
     Distro d = parse_os_release("NAME=\"Example Linux\"\nID=example\nID_LIKE=arch\n");
     check(d.name == "Example Linux" && d.like.size() == 2 && d.like[1] == "arch", "os-release: like arch");

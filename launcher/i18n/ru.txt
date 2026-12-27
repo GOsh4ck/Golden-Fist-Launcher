@@ -1132,6 +1132,7 @@ preflight.game_stopped_lines = Игра остановилась с ошибко
 preflight.in_folder = в {path}
 preflight.no_game = {path} не существует
 preflight.processor = Процессор
+preflight.processor_hidden = Если на этом ПК он есть, его возможности скрывает виртуальная машина или настройка.
 preflight.processor_lacks = Нет {features}: программе игры нужен процессор x86-64-v3 (Intel Haswell, AMD Excavator или новее)
 preflight.processor_lacks_more = Нет {features} и другого: программе игры нужен процессор x86-64-v3 (Intel Haswell, AMD Excavator или новее)
 preflight.processor_ok = Есть все, для чего собрана программа игры (x86-64-v3)

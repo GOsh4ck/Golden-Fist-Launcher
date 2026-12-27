@@ -1060,6 +1060,7 @@ preflight.game_stopped_lines = Das Spiel wurde mit einem Fehler beendet (Exit-Co
 preflight.in_folder = in {path}
 preflight.no_game = {path} existiert nicht
 preflight.processor = Prozessor
+preflight.processor_hidden = Hat dieser PC einen solchen, verbirgt eine virtuelle Maschine oder eine Einstellung, was er kann.
 preflight.processor_lacks = Es fehlt {features}: Das Spielprogramm braucht einen x86-64-v3-Prozessor (Intel Haswell, AMD Excavator oder neuer)
 preflight.processor_lacks_more = Es fehlen {features} und mehr: Das Spielprogramm braucht einen x86-64-v3-Prozessor (Intel Haswell, AMD Excavator oder neuer)
 preflight.processor_ok = Hat, wofür das Spielprogramm erstellt ist (x86-64-v3)

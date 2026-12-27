@@ -348,6 +348,11 @@ The first setup needs internet, a graphics driver with Vulkan 1.3 (it says so
 before building when this PC's has none: the newest one from the graphics
 card's maker brings it, except for cards too old for the game), an x86-64-v3 CPU and
 substantial free disk space for the tools, generated build and game.
+On a processor that lacks part of x86-64-v3 (AVX2, FMA and what came with them:
+Intel's before Haswell, AMD's before Excavator) the launcher names what is
+missing before it downloads or builds anything. A newer processor can look so
+too: in a virtual machine that does not pass its features on, or with AVX
+switched off in Windows or the PC's firmware settings.
 It can take a while; keep the extracted project folder for future updates.
 Downloads are private to ignored `local/` folders. Python, LLVM-MinGW and MinGit
 archives are SHA-256 pinned; Python packages are version pinned. Existing
