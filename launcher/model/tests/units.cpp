@@ -721,11 +721,12 @@ void self_update() {
 struct FakeProbe final : Probe {
     bool game = true;
     std::vector<std::string> missing;
-    bool compiler = true;
+    bool compiler = true, own = false;
     uint64_t free = 100'000'000'000, work_system = 1;
     bool exists(const fs::path&) override { return game; }
     std::vector<std::string> missing_cpu_features() override { return missing; }
     std::optional<Compiler> find_compiler(std::string* why) override {
+        if (own) return Compiler{"/kit/toolchain/bin/clang++", "Clang 21.1.8", true};
         if (compiler) return Compiler{"/usr/bin/clang++", "clang++ 21.1.6"};
         if (why) *why = "no C++ compiler was found";
         return std::nullopt;
@@ -741,7 +742,7 @@ void importer_parts() {
     const fs::path kit = "/kit";
     const auto names = [&](std::initializer_list<const char*> there) {
         std::string out;
-        for (const auto& [name, value] : importer_environment(kit, [&](const fs::path& p) {
+        for (const auto& [name, value] : importer_environment(kit, "/usr/bin/python3", [&](const fs::path& p) {
                  return std::any_of(there.begin(), there.end(), [&](const char* file) { return p == kit / file; });
              })) {
             if (name.starts_with("TTT2_")) out += name + "=" + fs::path(value).filename().string() + " ";
@@ -754,6 +755,20 @@ void importer_parts() {
              std::string("TTT2_NATIVE_DECIMATE=decimate.so TTT2_NATIVE_OODLE=oodle.so "));
     CHECK_EQ(names({"native/decimate.so", "native/oodle_helper"}),
              std::string("TTT2_NATIVE_DECIMATE=decimate.so TTT2_NATIVE_OODLE_HELPER=oodle_helper "));
+
+    // An AppImage's tools beside its kit: its gamescope is named, and its Python (no other) gets none of the player's
+    // Python settings.
+    const auto with = [](const fs::path& python, bool tools) {
+        return importer_environment("/usr/lib/ttt2/kit", python, [&](const fs::path& p) {
+            return tools && p == "/usr/lib/ttt2/tools/gamescope";
+        });
+    };
+    auto env = with("/usr/lib/ttt2/python/bin/python3", true);
+    CHECK_EQ(env["TTT2_GAMESCOPE"], std::string("/usr/lib/ttt2/tools/gamescope"));
+    CHECK(env.count("PYTHONPATH") && env.count("PYTHONHOME") && env["PYTHONNOUSERSITE"] == "1");
+    CHECK_EQ(env["PYTHONPATH"] + env["PYTHONHOME"], std::string());
+    env = with("/usr/bin/python3", false);
+    CHECK(!env.count("TTT2_GAMESCOPE") && !env.count("PYTHONPATH") && !env.count("PYTHONNOUSERSITE"));
 }
 
 void preflight() {
@@ -770,6 +785,10 @@ void preflight() {
     CHECK_EQ(checks[0].detail, std::string("TTT2.wua"));
     CHECK_EQ(checks[2].detail, std::string("clang++ 21.1.6 (/usr/bin/clang++)"));
     CHECK(checks[3].detail.ends_with("needed (the game, and building its program)"));
+    probe.own = true;
+    checks = run_checks(game, folder, work, probe, Processor::x86_64);
+    CHECK_EQ(checks[2].detail, std::string("Comes with the launcher (Clang 21.1.8)"));
+    probe.own = false;
 
     probe.game = false;
     probe.missing = {"avx2", "bmi2", "fma"};
@@ -3568,6 +3587,15 @@ void fighters_in_a_file(const fs::path& golden, const fs::path& scratch) {
         return text;
     };
     CHECK(missing(f).find("gamescope") != std::string::npos); // (x86-64: what Tekken 7 would need is said)
+    // The launcher's own gamescope and stand-in for pactl (an AppImage's) are nothing missing; the system's Xwayland,
+    // which that gamescope needs, may be.
+    Facts brought = f;
+    brought.status->gamescope = "/usr/lib/ttt2/tools/gamescope";
+    brought.status->pactl = "/usr/share/ttt2/characters/ttt2char/pulse.py";
+    brought.status->helper = brought.status->tekken8_helper = brought.status->cc = "prebuilt";
+    CHECK_EQ(missing(brought), std::string());
+    brought.status->xwayland_missing = true;
+    CHECK_EQ(missing(brought), std::string("Xwayland (gamescope runs Tekken 7 in it)"));
     f.caps.file_first = true;
     CHECK_EQ(missing(f), std::string());
     CHECK(characters_view(f).file_first);

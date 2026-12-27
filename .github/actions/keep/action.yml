@@ -1,0 +1,28 @@
+name: Keep for later builds
+description: Stores folders under a name for the take action, for the 90 days GitHub keeps a build's files.
+inputs:
+  name:
+    description: Its name, with the hash of what the folders are made from
+    required: true
+  path:
+    description: The folders, from the repository's (a pattern may name them)
+    required: true
+runs:
+  using: composite
+  steps:
+    # (In a tar, which keeps links and what may be executed.)
+    - shell: bash
+      env:
+        FOLDERS: ${{ inputs.path }}
+      run: |
+        mkdir -p .kept
+        # shellcheck disable=SC2086
+        tar -cf .kept/kept.tar $FOLDERS
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.name }}
+        path: .kept/kept.tar
+        if-no-files-found: error
+        overwrite: true
+    - shell: bash
+      run: rm -rf .kept

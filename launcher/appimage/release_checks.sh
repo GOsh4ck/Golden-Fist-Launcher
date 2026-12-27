@@ -221,6 +221,17 @@ release_check_licenses() {
     done
 }
 
+# release_check_importer_licenses DIR: DIR (what tools/linux/importer_tools.sh collected) has the license texts of
+# the importer's own programs (the main ones: that script stops when a text is not where it was).
+release_check_importer_licenses() {
+    local part
+    for part in python/cpython.txt python/openssl-3.txt numpy/LICENSE.txt pillow/LICENSE gamescope/gamescope.txt \
+        gamescope/wlroots.txt gamescope/wayland.txt gamescope/libxkbcommon.txt gamescope/pixman.txt gamescope/libdrm.txt \
+        gamescope/libx11-dev.txt gamescope/libxcb1-dev.txt gamescope/libluajit-5.1-dev.txt; do
+        [ -s "$1/$part" ] || die "the license text $part of the importer's programs is missing (or empty) in $1"
+    done
+}
+
 # release_check_static_sdl BUILD_DIR: the build's launcher has SDL built in (TTT2_LAUNCHER_SDL=static), not the
 # system's.
 release_check_static_sdl() {

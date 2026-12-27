@@ -4,7 +4,8 @@
 # packed with the AppImage type 2 runtime. Nothing of the game is in it: the
 # game program is built on the player's PC from their own .wua.
 #
-#   launcher/appimage/make_appimage.sh [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR
+#   launcher/appimage/make_appimage.sh [--kit DIR] [--importer-tools DIR] [--runtime-cache DIR] [--without-helpers]
+#                                      OUTPUT BUILD_DIR
 #
 # It is for PCs of the kind it is made on: x86-64 or ARM64.
 #
@@ -12,12 +13,21 @@
 # BUILD_DIR   a build folder of its own (new, empty, or one this script made):
 #             configured afresh each time (Release, Clang, Ninja, without the
 #             build tree's paths); the AppDir and the image are made in it
+# --kit DIR   the kit with its own compiler and libraries (tools/linux/kit.sh's
+#             BUILD/launcher/kit), as every release has: the player's PC then
+#             needs neither. Without it the kit is made here, for the compiler
+#             and libraries of the player's PC.
 # --runtime-cache DIR (else $TTT2_APPIMAGE_CACHE, else BUILD_DIR/appimage-cache):
 #             where the runtime is downloaded to, once (it must be the one
 #             pinned below, runtime_sha256)
 # --without-helpers  without MinGW: the kit then lacks t7helper.exe and
 #             t8helper.exe, which a release has (the importer builds them on a
 #             PC that has MinGW)
+# --importer-tools DIR  what adding fighters runs, for players who cannot
+#             install it (SteamOS, Bazzite, Silverblue): Python with numpy and
+#             Pillow, and gamescope, as tools/linux/importer_tools.sh makes
+#             them (its importer-tools-ARCH folder). A release has them;
+#             without it, the importer uses the player's own only
 # (--ui sdl, the only interface since the GTK one is gone, is still taken.)
 #
 # The launcher (launcher/app's ttt2-launcher) has SDL 3 built in
@@ -40,15 +50,15 @@
 # programs must be linked for the largest pages a kernel may have, which is
 # checked.
 #
-# The AppImage uses the system's C++ runtime (the kit's programs too: a static
-# libstdc++ would be this system's, compiled for its processor); the launcher
-# opens the display's libraries (X11, Wayland) when it starts. It is checked to need no newer glibc or libstdc++ than Ubuntu
-# 24.04 has, and no library it lacks (OpenSSL 3's, not 4's), also for the game
-# program the kit links (see below). AppRun
-# changes nothing of the environment, as
-# the programs the launcher starts (the compiler, Python, gamescope, Proton,
-# the game) must not load anything of the AppImage. The checks are
-# release_checks.sh's.
+# The launcher uses the system's C++ runtime (without --kit the kit's programs
+# too: a static libstdc++ would be this system's, compiled for its processor)
+# and opens the display's libraries (X11, Wayland) when it starts. It is
+# checked to need no newer glibc or libstdc++ than Ubuntu 24.04 has, and no
+# library it lacks (OpenSSL 3's, not 4's), as is the game program that a kit
+# made here links (kit.sh checks its own). AppRun changes nothing of the
+# environment, as the programs the launcher starts (the compiler, Python,
+# gamescope, Proton, the game) must not load anything of the AppImage. The
+# checks are release_checks.sh's.
 
 set -eu
 
@@ -82,12 +92,14 @@ case $machine in
 esac
 
 usage() {
-    echo "usage: $0 [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR"
+    echo "usage: $0 [--kit DIR] [--importer-tools DIR] [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR"
 }
 
 cache=${TTT2_APPIMAGE_CACHE:-}
 ui=sdl
 helpers=1
+kit=
+importer_tools=
 while [ $# -gt 0 ]; do
     case $1 in
         --ui)
@@ -97,6 +109,15 @@ while [ $# -gt 0 ]; do
             ;;
         --ui=*)
             ui=${1#*=}
+            shift
+            ;;
+        --kit)
+            [ $# -ge 2 ] || die "--kit needs a folder"
+            kit=$2
+            shift 2
+            ;;
+        --kit=*)
+            kit=${1#*=}
             shift
             ;;
         --runtime-cache)
@@ -110,6 +131,15 @@ while [ $# -gt 0 ]; do
             ;;
         --without-helpers)
             helpers=
+            shift
+            ;;
+        --importer-tools)
+            [ $# -ge 2 ] || die "--importer-tools needs a folder"
+            importer_tools=$2
+            shift 2
+            ;;
+        --importer-tools=*)
+            importer_tools=${1#*=}
             shift
             ;;
         -h | --help)
@@ -141,6 +171,18 @@ output=$(realpath -m -- "$1")
 build=$(realpath -m -- "$2")
 cache=$(realpath -m -- "${cache:-$build/appimage-cache}")
 [ -d "$(dirname "$output")" ] || die "$(dirname "$output") is not a folder"
+if [ -n "$kit" ]; then
+    kit=$(realpath -e -- "$kit") || die "the kit is not there"
+    [ -x "$kit/toolchain/bin/clang" ] && [ -s "$kit/NOTICE" ] || die "$kit is not a kit with its own compiler (tools/linux/kit.sh)"
+    [ "$(cat "$kit/VERSION")" = "$(sed -n 's/^set(TTT2_LAUNCHER_VERSION \([0-9.]*\))$/\1/p' "$repo/launcher/builder/CMakeLists.txt")-$(git -C "$repo" rev-parse --short=12 HEAD)" ] ||
+        die "$kit is $(cat "$kit/VERSION"), not this commit's: make it again (tools/linux/kit.sh)"
+fi
+if [ -n "$importer_tools" ]; then
+    importer_tools=$(realpath -e -- "$importer_tools") || die "$importer_tools is not there"
+    for file in lib/python/bin/python3 lib/tools/gamescope licenses; do
+        [ -e "$importer_tools/$file" ] || die "$importer_tools has no $file: make it with tools/linux/importer_tools.sh"
+    done
+fi
 # (The compile flags below are a list split at spaces.)
 case $repo$build in
     *[[:space:]]*) die "the source and build folders' paths must not have spaces" ;;
@@ -149,7 +191,7 @@ esac
 for tool in cmake ninja clang clang++ ld.lld readelf objdump mksquashfs sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
-[ -z "$helpers" ] || command -v x86_64-w64-mingw32-gcc >/dev/null ||
+[ -z "$helpers" ] || [ -n "$kit" ] || command -v x86_64-w64-mingw32-gcc >/dev/null ||
     die "x86_64-w64-mingw32-gcc (MinGW-w64) is not installed: it builds the kit's t7helper.exe and t8helper.exe"
 
 # Only a build folder of its own: reconfiguring another (a build of the game
@@ -194,9 +236,13 @@ cmake --fresh -S "$repo" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
     "-DCMAKE_C_FLAGS=$prefix_maps" "-DCMAKE_CXX_FLAGS=$prefix_maps" "-DCMAKE_EXE_LINKER_FLAGS=$linker_flags" \
     -DTTT2_LAUNCHER_BUILD_TREE_PATHS=OFF -DTTT2_GENERATED_DIR= -DTTT2_RPX= ${openssl[@]+"${openssl[@]}"} \
-    -DTTT2_LAUNCHER_SDL=static
+    -DTTT2_LAUNCHER_SDL=static "-DTTT2_READY_KIT=$kit"
 release_check_static_sdl "$build"
-cmake --build "$build" --target ttt2-launcher ttt2_kit
+if [ -n "$kit" ]; then
+    cmake --build "$build" --target ttt2-launcher
+else
+    cmake --build "$build" --target ttt2-launcher ttt2_kit
+fi
 
 # 2. The AppDir: what cmake --install puts in usr/, and the AppImage's own
 # files at its root.
@@ -215,6 +261,10 @@ unexpected() {
             ./usr/lib/ttt2/kit/include/cafe/*.h) ;;
             ./usr/lib/ttt2/kit/lib/*.a | ./usr/lib/ttt2/kit/lib/generated_stub.o) ;;
             ./usr/lib/ttt2/kit/kit.ini | ./usr/lib/ttt2/kit/VERSION) ;;
+            # (tools/linux/kit.sh's: the compiler, the library to link with, and where they come from)
+            ./usr/lib/ttt2/kit/toolchain/* | ./usr/lib/ttt2/kit/lib/libvulkan.so | ./usr/lib/ttt2/kit/NOTICE)
+                [ -n "$kit" ] || echo "$file"
+                ;;
             ./usr/lib/ttt2/kit/t7helper.exe | ./usr/lib/ttt2/kit/t8helper.exe) ;;
             ./usr/lib/ttt2/kit/native/*)
                 [[ " ${native_parts[*]} " == *" ${file#./usr/lib/ttt2/kit/native/} "* ]] || echo "$file"
@@ -300,15 +350,23 @@ fi
 # as needing more than the baseline (see LLD above), nor hold an AVX-512
 # instruction; on ARM64 all, and the game program as the kit links it
 # (kit_check), must start with pages of any size.
-release_check_processor "$appdir"
-if [ "$machine" = aarch64 ]; then release_check_processor "$build/launcher/builder/kit_check"; fi
+if [ -n "$kit" ]; then
+    # (kit.sh checked its programs and the game program it links: glibc, libraries, processor. Its OpenSSL has AVX-512
+    # code that only a processor with it runs, and its sysroot holds glibc, which is only linked with.)
+    release_check_processor "$appdir/usr/bin" "$appdir/usr/lib/ttt2/kit/native"
+else
+    release_check_processor "$appdir"
+    if [ "$machine" = aarch64 ]; then release_check_processor "$build/launcher/builder/kit_check"; fi
+fi
 
 # Nor may they, or the game program as the kit links it (kit_check), need a
 # newer glibc or libstdc++ than the oldest distributions it is for have
 # (Ubuntu 24.04: glibc 2.39, GCC 14's libstdc++). kit_check is linked here,
 # against this system's glibc; the game is linked on the players' PCs,
 # against theirs (release_newest_glibc_linked_here).
-for program in "$appdir/usr/bin/ttt2-launcher" "${kit_programs[@]}" "$build/launcher/builder/kit_check"; do
+linked_here=("$build/launcher/builder/kit_check")
+if [ -n "$kit" ]; then linked_here=(); fi
+for program in "$appdir/usr/bin/ttt2-launcher" "${kit_programs[@]}" "${linked_here[@]}"; do
     if [ "${program##*/}" = kit_check ]; then
         release_check_versions --linked-here "$program"
     else
@@ -325,9 +383,44 @@ done
 known_libraries=(libc.so.6 libm.so.6 "$release_loader" libgcc_s.so.1 libstdc++.so.6 libcrypto.so.3 libz.so.1
     libzstd.so.1 libvulkan.so.1 libSDL3.so.0 libshaderc_shared.so.1)
 release_check_launcher_libraries "$appdir/usr/bin/ttt2-launcher"
-for program in "$appdir/usr/bin/ttt2-launcher" "${kit_programs[@]}" "$appdir/usr/lib/ttt2/kit/kit.ini"; do
+kit_ini=("$appdir/usr/lib/ttt2/kit/kit.ini")
+if [ -n "$kit" ]; then kit_ini=(); fi # (it names none: all are in the kit)
+for program in "$appdir/usr/bin/ttt2-launcher" "${kit_programs[@]}" "${kit_ini[@]}"; do
     release_check_libraries "$program" "${known_libraries[@]}"
 done
+
+# The importer's own programs, with the same demands: they start on any
+# processor of their kind and with the oldest distributions' libraries, and
+# need no library but those and their own. (Python's packages and OpenSSL
+# choose between code for several processors as they start, AVX-512 among it:
+# only the mark that stops a program from starting is looked for there.)
+if [ -n "$importer_tools" ]; then
+    lib=$appdir/usr/lib/ttt2
+    cp -a "$importer_tools/lib/python" "$importer_tools/lib/tools" "$lib/"
+    mkdir -p "$appdir/usr/share/licenses/ttt2-launcher/licenses"
+    cp -a "$importer_tools/licenses" "$appdir/usr/share/licenses/ttt2-launcher/licenses/importer-tools"
+    found=$(cd "$lib/tools" && find . -mindepth 1 ! -name gamescope ! -name gamescopereaper)
+    [ -z "$found" ] || die "$importer_tools/lib/tools holds what the importer does not run: $found"
+    release_check_importer_licenses "$appdir/usr/share/licenses/ttt2-launcher/licenses/importer-tools"
+    release_check_processor "$lib/tools"
+    if [ "$machine" = aarch64 ]; then release_check_alignment "$lib/python"; else release_check_isa_level "$lib/python"; fi
+    own=$(find "$lib/python" -name '*.so*' -printf '%f ')
+    find "$lib/tools" "$lib/python/bin" "$lib/python/lib" -type f \( ! -path "$lib/python/lib/*" -o -name '*.so*' \) |
+        while IFS= read -r program; do
+            release_check_versions "$program"
+            # shellcheck disable=SC2086
+            release_check_libraries "$program" libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libutil.so.1 librt.so.1 libz.so.1 \
+                "$release_loader" libgcc_s.so.1 libstdc++.so.6 $own
+        done || exit 1
+    env -i "$lib/tools/gamescope" --version >/dev/null 2>&1 || die "the importer's gamescope does not start"
+    said=$(env -i HOME="$build" PYTHONDONTWRITEBYTECODE=1 "$lib/python/bin/python3" "$repo/tools/characters/launcher.py" status) ||
+        die "the importer does not start with its own Python"
+    for word in '"numpy": true' '"pillow": true'; do
+        [[ $said == *"$word"* ]] || die "the importer's own Python lacks a package ($word is not in its status)"
+    done
+else
+    echo "make_appimage.sh: without the importer's own Python and gamescope (--importer-tools)" >&2
+fi
 
 # What an older launcher asks a new AppImage before it puts it in its place:
 # its version, answered without a display (or anything of SDL), exactly.

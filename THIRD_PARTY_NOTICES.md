@@ -60,6 +60,22 @@ licenses of their own:
 | mimalloc (Microsoft, Daan Leijen) | in that runtime | MIT | `licenses/appimage-runtime/mimalloc.txt` |
 | musl (Rich Felker and contributors) | in that runtime | MIT | `licenses/appimage-runtime/musl.txt` |
 
+What adding fighters runs (`tools/linux/importer_tools.sh`) is in `usr/lib/ttt2`, each part under its own license; the
+texts are in `licenses/importer-tools/` there:
+
+| Work | Where | License | Text |
+|---|---|---|---|
+| CPython 3.14.11 (Python Software Foundation), built by python-build-standalone 20261215 (Gregory Szorc, Astral) | `python` | PSF License 2 | `python/cpython.txt` |
+| OpenSSL 3; bzip2; expat; libffi; liblzma; mpdecimal; zlib, zlib-ng; zstd | in that Python | Apache-2.0; bzip2's; MIT; MIT; 0BSD; BSD 2-Clause; zlib; BSD 3-Clause (or GPL 2) | `python/` |
+| numpy 2.5.4 (NumPy Developers), its x86-64 and ARM64 wheels from PyPI | `python`'s packages | BSD 3-Clause; in it OpenBLAS (BSD 3-Clause), LAPACK (BSD 3-Clause) and, on x86-64, GCC's libgfortran (GPL 3 with the GCC Runtime Library Exception 3.1) and libquadmath (LGPL 2.1 or newer), as libraries of their own in `numpy.libs` | `numpy/` |
+| Pillow 13.0.0 (Jeffrey A. Clark and contributors), its wheels from PyPI | `python`'s packages | MIT-CMU; in it libjpeg-turbo, libtiff, OpenJPEG, libpng and others | `pillow/LICENSE` |
+| gamescope 3.17.4 (Valve), changed by `tools/linux/gamescope.patch` | `tools` | BSD 2-Clause | `gamescope/gamescope.txt` |
+| wlroots 0.20.2; Wayland 1.26.0 and its protocols 1.50; libdrm 2.4.134; pixman 0.46.4; libxkbcommon 1.13.3; libdisplay-info 0.4.0; LuaJIT; libffi; the X.Org client libraries (libX11, libxcb and others, Debian 12's) | in that gamescope | MIT, and the X.Org authors' notices of the same kind | `gamescope/` |
+| vkroots; Vulkan-Headers; SPIRV-Headers; GLM; stb; sol2; ReShade's compiler (Patrick Mours); AMD FidelityFX FSR 1; NVIDIA Image Scaling; Snapdragon GSR 1 | in that gamescope | Apache-2.0 or MIT; Apache-2.0 or MIT; MIT; MIT; public domain or MIT; MIT; BSD 3-Clause; MIT; MIT; BSD 3-Clause | `gamescope/` |
+
+The sources of the LGPL and GPL libraries in numpy's wheel are GCC's (https://gcc.gnu.org; the wheel's own text names
+them), and each is a file of its own there, which can be replaced.
+
 The runtime is used as its project publishes it. Its source, the libfuse patch and the scripts that build it with these
 libraries (zstd, zlib, mimalloc and musl are Alpine Linux 3.21's):
 https://github.com/AppImage/type2-runtime/tree/fedfad51acc2860b2916a1eef32ba4a500ff31ef, for the ARM64 one
@@ -108,5 +124,11 @@ that script fetches each pinned to its SHA-256 (shaderc: the NDK's own source).
 | DLSSNR-AMD (mochizuki0323; with the third-party parts its `THIRD_PARTY.md` names) | MIT (its `LICENSE` and `THIRD_PARTY.md`, put beside the plugin as `DLSSNR-AMD-LICENSE` and `DLSSNR-AMD-THIRD_PARTY.md`) | `tools/characters/ttt2char/dlss5.lock.json` (commit and SHA-256 on GitLab) | the game on RDNA 4 (AMD Radeon RX 9000 series) when Neural Rendering is on: the launcher's Get Neural Rendering downloads its source and builds this project's plugin (`plugins/nr`) with it on the player's PC, on request; this project contains none of its code and no release ships it. The network's files are made there from the player's own `nvngx_dlssnr.dll` (NVIDIA's, under NVIDIA's licence), of which this project has nothing |
 | glslang 16.5.0 (Khronos Group) | BSD 3-Clause and others (its `LICENSE.txt`) | `tools/characters/ttt2char/dlss5.lock.json` | Get Neural Rendering on Linux: compiles the shaders on the player's PC, then is removed (on Windows it is built from the source named above) |
 
-On Linux the game program and the kit's programs also link the system's SDL3 (zlib), shaderc (Apache-2.0), the Vulkan
+The AppImage's (and the `.tar.gz`'s) kit has its own compiler and the libraries the game is linked with; its `NOTICE`
+(`usr/lib/ttt2/kit/NOTICE`) names each with its version and license and holds the texts. They are LLVM's Clang, LLD,
+libc++, libunwind and compiler-rt (Apache-2.0 with the LLVM exception; `tools/linux/toolchain.sh`), Debian 12's glibc
+headers, start files and libraries to link with (LGPL-2.1-or-later) and Linux kernel headers (GPL-2.0 with the
+Linux-syscall-note; `tools/linux/debian.lock.json`), and SDL 3, shaderc, OpenSSL 3.5.10, zstd and zlib
+(`tools/linux/kit.sh`). In a launcher built from source,
+the game program and the kit's programs link the system's SDL3 (zlib), shaderc (Apache-2.0), the Vulkan
 loader (Apache-2.0), OpenSSL (Apache-2.0), zstd (BSD) and zlib; see `README.md` (License).

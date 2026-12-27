@@ -942,6 +942,11 @@ CharactersView characters_view(const Facts& facts) {
             names.emplace_back("gamescope");
             packages.push_back(Package::kGamescope);
         }
+        if (s.xwayland_missing && (for7 || for8)) {
+            missing.push_back(tr("chars.need_xwayland", "Xwayland (gamescope runs {games} in it)", {{"games", games}}));
+            names.emplace_back("Xwayland");
+            packages.push_back(Package::kXwayland);
+        }
         if (s.pactl.empty() && (for7 || for8)) {
             missing.push_back(for7 && for8 ? tr("chars.need_pactl_both", "pactl (a silent sound output for them)")
                                            : tr("chars.need_pactl", "pactl (a silent sound output for it)"));

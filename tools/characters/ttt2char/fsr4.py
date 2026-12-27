@@ -191,6 +191,29 @@ def family():
     return None
 
 
+def image_based():
+    """Whether this system's own files cannot be added to (SteamOS, Bazzite, Fedora's Atomic desktops, NixOS): the
+    launcher's rule (launcher/core/distro.cpp)."""
+    if os.path.exists('/run/ostree-booted'):
+        return True
+    try:
+        with open('/etc/os-release', encoding='utf-8') as f:
+            values = dict(re.findall(r'^([A-Z_]+)=["\']?([^"\'\n]*)', f.read(), re.M))
+    except OSError:
+        return False
+    if values.get('ID') in ('steamos', 'nixos', 'guix') or values.get('VARIANT_ID') in (
+            'silverblue', 'kinoite', 'sericea', 'onyx', 'atomic', 'iot', 'coreos'):
+        return True
+    return any(name in word for word in [values.get('ID', '')] + values.get('ID_LIKE', '').split()
+               for name in ('microos', 'aeon', 'kalpa', 'bazzite'))
+
+
+def image_based_text(what):
+    return tr('distro.image_based', "This system's own files cannot be changed with a package manager: {what} must come "
+                                    "from a toolbox or distrobox container, or from the system's own way of adding "
+                                    "software.", what=what)
+
+
 def compilers():
     """(C compiler, C++ compiler) as found: $CC/$CXX, else Clang, else GCC; None for one not found."""
     def find(names):
@@ -247,6 +270,8 @@ def missing_tools():
 def missing_text(missing, distro=None):
     """Why building cannot start, naming what is missing and the command that installs it on this distribution."""
     what = ', '.join(WHAT[m] for m in missing)
+    if distro is None and image_based():
+        return image_based_text(what)
     distro = family() if distro is None else distro
     if distro is None or distro < 0:
         return tr('fsr4.missing', 'Building FSR 4 needs {what}: install them with the package manager, then try again.',

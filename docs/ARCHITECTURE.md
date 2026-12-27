@@ -3312,7 +3312,10 @@ stance's open left hand).
 fighter's moveset is readable only once the game has loaded it, so the game
 runs, unseen and untouched: Proton inside gamescope's headless backend, its
 sound sent to a silent sink of its own (it does not start without an audio
-device). A small Windows program built with MinGW runs in the game's prefix
+device). `ttt2char/hidden.py` says which programs those are: the player's own
+gamescope and `pactl`, else the gamescope the launcher names in
+`$TTT2_GAMESCOPE` and `ttt2char/pulse.py`, which sends PulseAudio's three
+requests (load, list and unload a module) through the system's `libpulse.so.0`. A small Windows program built with MinGW runs in the game's prefix
 (served over a localhost socket that wants a per-run secret: Proton's
 launcher passes no stdin or stdout on). It asks Steam, as the game does,
 which DLC the player owns (only owned fighters are dumped), and it calls
@@ -3669,7 +3672,8 @@ sets, as it does for Tekken 8's 49.
 Launcher" ("Ultimate Launcher" up to 0.8.0), released as an AppImage and a
 Windows `.exe`. Nothing derived from the game may be shipped, so the game
 program is built on the player's PC from their own `.wua`, by the tools this
-build uses and the system's C++ compiler (the kit, below; on Windows Set Up
+build uses and a C++ compiler: the AppImage's own, or the system's in a build
+from source (the kit, below; on Windows Set Up
 Game builds the project itself with a pinned LLVM-MinGW,
 `launcher/windows/setup_game.py`).
 
@@ -3699,13 +3703,33 @@ Game builds the project itself with a pinned LLVM-MinGW,
   code (the tables of `cafe/generated.h`, no entries, and the `sub_*`
   functions it calls or hooks, by name only): the kit build links it with
   `kit.ini`'s lines and starts it before it writes them.
+- **The AppImage's kit** has its own compiler and libraries, for systems
+  that have neither (SteamOS, Fedora Atomic). `tools/linux/toolchain.sh`
+  builds Clang and LLD as one program (the phone's LLVM, its version pinned
+  in `tools/android/toolchain.sh`) with libc++, libunwind and compiler-rt,
+  against Debian 12's glibc 2.36 (`tools/linux/debian.py`, packages pinned by
+  SHA-256), and puts glibc's headers, start files and libraries beside them:
+  a folder that works wherever it lies, since Clang looks for its sysroot and
+  C++ library from its own place, and that holds no links (`clang++` and
+  `ld.lld` are scripts that start `llvm` as these), for a `.tar.gz` unpacked
+  on exFAT. `tools/linux/kit.sh` builds SDL 3 (with the
+  launcher's options), shaderc, OpenSSL, zstd and zlib as archives with it,
+  then `ttt2_kit` with `TTT2_LINUX_KIT` and `cmake/toolchain-linux-kit.cmake`.
+  Its `kit.ini` names the compiler (`compiler`) and no `libraries`: the game
+  program needs glibc 2.36 and `libvulkan.so.1` and nothing else, and libc++
+  is hidden in it, as the graphics driver brings libstdc++ into the same
+  process. `ttt2-build` takes that compiler whatever the PC has (`$CXX` too);
+  `--compiler` or `$TTT2_COMPILER` names another, which compiles against the
+  kit's C and C++ libraries (`chosen`) while the kit's links. The launcher's
+  own build installs that kit as it is (`TTT2_READY_KIT`, `make_appimage.sh
+  --kit`).
 - **`ttt2-build check|install|update`** checks the game's
   `code/Tekken.rpx` (the v16 hash; the update over the base game, as
   `wua.cpp` reads it), the processor (x86-64-v3; on ARM64 any, and whether
   the kernel can switch x86-64's memory order on, asked in a child process
   with `PR_SET_MEM_MODEL`; `TTT2_MEMORY_ORDER=software` builds as if it
   could not), that cafe-recomp starts,
-  a compiler (`--compiler`, `$CXX`, else `clang++`, `clang++-N`, `g++`,
+  a compiler (in a kit without its own: `--compiler`, `$CXX`, else `clang++`, `clang++-N`, `g++`,
   `g++-N`; one that says it is a compiler tried already is skipped, so each
   of ccache's links counts; each tried on a file that needs guaranteed tail
   calls and links C++ with libstdc++), the libraries, then the stub linked
@@ -3959,13 +3983,28 @@ Game builds the project itself with a pinned LLVM-MinGW,
   the app id `io.github.petexy.TekkenTag2UltimateEdition` (the bus name, the
   menu entry, the icon).
 
-**The AppImage**: `launcher/appimage/make_appimage.sh OUTPUT BUILD_DIR`
+**The importer's own programs** (`tools/linux/importer_tools.sh`, given to
+`make_appimage.sh` with `--importer-tools`): `usr/lib/ttt2/python` (`find_python`
+takes it before the system's) and `usr/lib/ttt2/tools/gamescope`, beside the
+kit. `importer_environment` names that gamescope to the importer, and keeps
+the player's `PYTHONPATH`, `PYTHONHOME` and own packages from that Python (no
+other). gamescope has everything but the C and C++ runtimes built in and
+shows none of it: it loads the system's Vulkan driver, which brings libraries
+of the same names (libwayland-client, libxcb, libdrm) and must get the
+system's. It finds nothing through the environment, so that what it starts,
+Proton and the game, inherits nothing of the AppImage's. `gamescope.patch`
+takes out what only its other backends use (libinput, libudev, libdecor),
+lets it build with GCC 12's libstdc++, and has it find `gamescopereaper`
+beside itself. Python's modules are compiled ahead (unchecked `.pyc` files:
+the AppImage is read-only, and compiling them at each start took 0.45 s).
+
+**The AppImage**: `launcher/appimage/make_appimage.sh --kit KIT --importer-tools TOOLS OUTPUT BUILD_DIR`
 configures BUILD_DIR afresh (a folder of its own: it refuses another build
 folder) for Release with Clang and Ninja, with
 `TTT2_LAUNCHER_BUILD_TREE_PATHS=OFF`, without `TTT2_GENERATED_DIR` and
 `TTT2_RPX`, and with `-ffile-prefix-map` so that the source paths the
-runtime's messages name are relative; it builds `ttt2-launcher` and
-`ttt2_kit`, installs them with `cmake --install --prefix AppDir/usr --strip`,
+runtime's messages name are relative; it builds `ttt2-launcher` (and
+`ttt2_kit` without `--kit`), installs it with the kit with `cmake --install --prefix AppDir/usr --strip`,
 refuses an AppDir holding anything but the launcher, the kit, the importer's
 scripts and C sources (and checks that what a Tekken 8 import needs is there), the desktop entry, the icon and
 the license texts of what is built in, `usr/share/licenses/ttt2-launcher` (nothing of the game, no tests, no
@@ -3986,8 +4025,10 @@ refuses an AppDir with any file marked above the baseline. Nor may any
 file hold an AVX-512 instruction: such a system's own static libraries are
 compiled for its processor (the kit's programs once linked CachyOS's
 x86-64-v4 `libstdc++.a` and `libgcc_eh.a`, and a Steam Deck stopped them at
-start-up with SIGILL, "exit code 132"), so the kit's programs use the
-system's libstdc++, like the launcher. On ARM64 the check is instead that
+start-up with SIGILL, "exit code 132"), so without `--kit` the kit's
+programs use the system's libstdc++, like the launcher. (`kit.sh`'s kit
+holds nothing of that system. Its OpenSSL has AVX-512 code that only a
+processor with it runs, so it is left out of this check.) On ARM64 the check is instead that
 every segment is aligned to 64 KiB, the largest page a kernel there may
 have: a program linked for 4 KiB pages does not start on Asahi Linux's
 16 KiB ones. cafe-recomp is C++23: GCC 16's
@@ -4001,18 +4042,14 @@ calls to versions up to 2.39. The script refuses (`release_checks.sh`)
 any of the programs, and the game program as the kit links it
 (`kit_check`), that needs a newer glibc or libstdc++ than Ubuntu 24.04 has
 (2.39, GCC 14's), or a library the launcher must not need, and a launcher
-whose `--version`, without a display, is not `ttt2-launcher <version>`. The game
-program needs glibc 2.38 and GCC 13.2's (`kit.ini`'s `needs`); the
-kit's programs need libstdc++ (as the launcher), libcrypto 3, zstd and zlib,
+whose `--version`, without a display, is not `ttt2-launcher <version>`. With
+`--kit` the kit's programs need glibc 2.36 and nothing else, the game program
+`libvulkan.so.1` too, which `kit.sh` checks. Without it the game program needs
+glibc 2.38 and GCC 13.2's libstdc++ (`kit.ini`'s `needs`), and the
+kit's programs libstdc++ (as the launcher), libcrypto 3, zstd and zlib,
 which such distributions all have. (GCC 16's libstdc++ exports std::string's C++20 members, so a
 call to one that is not inlined makes a program need it: `install.cpp`
-calls string_view's.) It is about 6.5 MB.
-
-Still to do for an AppImage for any distribution: ship SDL 3 (Ubuntu 24.04
-has none; any 3.2 or newer will do) and shaderc in the kit for the game
-program (link those, copy them to `<install>/lib/` with a mark that
-uninstall then deletes it by, as it leaves any `lib/` alone now, and add an
-`$ORIGIN/lib` rpath). The player's compiler cannot be bundled.
+calls string_view's.)
 
 **The Windows `.exe`**: `launcher/windows/make_launcher_exe.py OUTPUT`
 cross-builds the same program with MinGW-w64 (`TTT2_LAUNCHER_ONLY`, SDL 3

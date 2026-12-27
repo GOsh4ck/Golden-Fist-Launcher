@@ -79,6 +79,18 @@ std::vector<std::string> missing_cpu_features() {
     return missing_cpu_features(text.str());
 }
 
+std::optional<Compiler> kit_compiler(const fs::path& kit) {
+    // (By its folder: where the program itself is missing from it, the builder says that the launcher is incomplete.)
+    const fs::path program = kit / "toolchain/bin/clang++";
+    std::error_code ec;
+    if (kit.empty() || !fs::is_directory(kit / "toolchain", ec)) return std::nullopt;
+    if (const char* named = std::getenv("TTT2_COMPILER"); named && *named) return Compiler{named, named, false};
+    std::ifstream in(kit / "toolchain/VERSION"); // "Clang 21.1.8"
+    std::string name;
+    std::getline(in, name);
+    return Compiler{program, name.empty() ? "Clang" : name, true};
+}
+
 std::optional<Compiler> find_compiler(std::string* why) {
     if (const char* cxx = std::getenv("CXX"); cxx && *cxx) {
         // (It may hold a launcher first: "ccache clang++".)

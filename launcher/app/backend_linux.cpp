@@ -49,6 +49,7 @@ model::Facts start_facts(const Places& places, const fs::path& here, const fs::p
     f.importer = find_importer(here, TTT2_LAUNCHER_SOURCE_IMPORTER);
     f.python = find_python(here);
     f.builder = there(f.kit / "bin/ttt2-build");
+    f.own_compiler = kit_compiler(f.kit).has_value();
     f.this_build = kit_version(f.kit);
     f.build_commit = *kBuildCommit ? kBuildCommit : build_commit(f.this_build);
     f.chosen_game = chosen_game;

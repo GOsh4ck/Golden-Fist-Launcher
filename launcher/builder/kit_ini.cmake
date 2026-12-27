@@ -15,6 +15,13 @@
 # needs      what the kit's programs and the game program need of the C and
 #            C++ libraries, in words, for ttt2-build's messages
 #
+# The AppImage's kit (TOOLCHAIN: its compiler's folder, in the kit) also has
+#
+# compiler   its own compiler, which compiles and links unless another is
+#            chosen; libraries is empty then: all are in the kit
+# chosen     for another compiler: the kit's C and C++ libraries in place of
+#            the system's (it only compiles; the kit's own links)
+#
 # It is written once the kit is known to work here: the generated code's
 # stub (STUB_SOURCE) compiled and linked with these lines by this build's
 # compiler (CXX) into a program (CHECK) that starts. The stub's object
@@ -32,6 +39,22 @@ list(APPEND link_arguments -Wl,--end-group)
 list(JOIN link_arguments " " link)
 
 file(STRINGS ${LIBRARIES} files)
+if(TOOLCHAIN)
+    # The Vulkan loader is the only library that stays the player's: a copy
+    # to link with, which the program needs by its soname.
+    get_filename_component(kit_lib ${KIT_INI} DIRECTORY)
+    foreach(file IN LISTS files)
+        if(NOT file MATCHES "/libvulkan\\.so")
+            message(FATAL_ERROR "kit.ini: ${file} is not in the kit")
+        endif()
+        file(REAL_PATH ${file} file)
+        configure_file(${file} ${kit_lib}/lib/libvulkan.so COPYONLY)
+        string(APPEND link " \${KIT}/lib/libvulkan.so")
+        list(APPEND link_arguments \${KIT}/lib/libvulkan.so)
+    endforeach()
+    set(files)
+    set(CXX ${TOOLCHAIN}/bin/clang++)
+endif()
 set(sonames)
 foreach(file IN LISTS files)
     execute_process(COMMAND ${READELF} -d ${file} OUTPUT_VARIABLE dynamic RESULT_VARIABLE failed ERROR_QUIET)
@@ -111,6 +134,14 @@ libraries = @libraries@
 flags = @flags@
 needs = @needs@
 ]] @ONLY)
+if(TOOLCHAIN)
+    # (Debian keeps part of glibc's headers in a folder of the processor's, which only some GCCs look in.)
+    string(REPLACE "-unknown" "" debian ${TRIPLE})
+    file(APPEND ${KIT_INI} "compiler = \${KIT}/toolchain/bin/clang++\n"
+        "chosen = --sysroot=\${KIT}/toolchain/sysroot -nostdinc++ "
+        "-isystem \${KIT}/toolchain/include/${TRIPLE}/c++/v1 -isystem \${KIT}/toolchain/include/c++/v1 "
+        "-idirafter \${KIT}/toolchain/sysroot/usr/include/${debian}\n")
+endif()
 if(ORDERED)
     list(JOIN ORDERED " " ordered)
     file(APPEND ${KIT_INI} "ordered = ${ordered}\n")

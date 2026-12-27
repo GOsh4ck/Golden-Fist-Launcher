@@ -215,6 +215,8 @@ def linux_kit(jobs=None):
         missing.append('vulkan')            # (fsr4 asks pkg-config for it: without that, the header's usual place)
     if missing:
         what = ', '.join(fsr4.WHAT[m] for m in missing)
+        if fsr4.image_based():
+            raise InputError(fsr4.image_based_text(what))
         distro = fsr4.family()
         if distro is None:
             raise InputError(tr('dlss5.missing', 'Building Neural Rendering needs {what}: install them with the package manager, '

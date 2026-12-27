@@ -246,7 +246,8 @@ void App::make_model() {
     m::Facts facts = start_facts(places_, program_file().parent_path(), o_.game, &appimage_, &banner_);
     auto commands = std::make_unique<m::LinuxCommands>();
     commands->importer_env =
-        m::importer_environment(facts.kit, [](const fs::path& p) { std::error_code ec; return fs::exists(p, ec); });
+        m::importer_environment(facts.kit, facts.python,
+                                [](const fs::path& p) { std::error_code ec; return fs::exists(p, ec); });
     commands->game_log = places_.game_log();
     commands_ = std::move(commands);
     display_file_ = places_.display();
@@ -1962,14 +1963,16 @@ void App::run_preflight(const fs::path& game, const fs::path& folder, uint64_t g
     (void)folder;
     (void)generation;
 #else
-    const fs::path work = places_.build_work();
+    const fs::path work = places_.build_work(), kit = model_->facts().kit;
     ++working_;
-    spawn([this, game, folder, work, generation] {
+    spawn([this, game, folder, work, kit, generation] {
 #if defined(__ANDROID__)
+        (void)kit;
         // (A phone: the game a document, the program the app's own; the kit, its tools and the space.)
         std::vector<m::Check> checks = android::install_checks(game);
 #else
         m::SystemProbe probe;
+        probe.kit = kit;
         std::vector<m::Check> checks = m::run_checks(game, folder, work, probe);
 #endif
         // (The model takes them only for the request they answer: generation.)

@@ -235,10 +235,24 @@ class Fsr4(unittest.TestCase):
         # Before anything is downloaded.
         with mock.patch.object(fsr4, 'missing_tools', return_value=['cmake']), \
                 mock.patch.object(fsr4, 'supported', return_value=None), \
+                mock.patch.object(fsr4, 'image_based', return_value=False), \
                 mock.patch.object(fsr4, 'family', return_value=1):
             with self.assertRaisesRegex(InputError, 'sudo apt install cmake'):
                 fsr4.get(self.where, self.work, self.lock)
         self.assertFalse(os.path.exists(self.work))
+
+    def test_on_an_image_based_system_no_command(self):
+        def told(release, ostree=False):
+            with mock.patch('builtins.open', mock.mock_open(read_data=release)), \
+                    mock.patch.object(fsr4.os.path, 'exists', return_value=ostree):
+                return fsr4.missing_text(['cmake'])
+        for release in ('ID=steamos\nID_LIKE=arch\n', 'ID=fedora\nVARIANT_ID=silverblue\n', 'ID=bazzite\nID_LIKE="fedora"\n',
+                        'ID="opensuse-microos"\nID_LIKE="suse opensuse"\n'):
+            self.assertIn('toolbox or distrobox', told(release))
+            self.assertNotIn('sudo', told(release))
+        self.assertIn('toolbox or distrobox', told('ID=fedora\n', ostree=True))
+        self.assertIn('sudo dnf install', told('ID=fedora\n'))
+        self.assertIn('sudo pacman', told('ID=cachyos\nID_LIKE=arch\n'))
 
     def test_only_x86_64_linux(self):
         with mock.patch.object(fsr4.platform, 'machine', return_value='aarch64'):

@@ -294,6 +294,7 @@ struct Facts {
     // Windows: what the game program needs and this PC's processor lacks (missing_cpu_features): no task that builds
     // or runs the program starts. (Linux: the preflight's check, and ttt2-build's own.)
     std::vector<std::string> processor_lacks;
+    bool own_compiler = false; // the kit brings its compiler (kit_compiler: the AppImage's)
     std::string this_build;   // kit_version ("0.8.0-1cab8c68f39b"); Windows: files_id in that form
     std::string build_commit; // this build's commit, empty when not known
 

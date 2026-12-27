@@ -1,0 +1,258 @@
+--- a/src/hdmi.h
++++ b/src/hdmi.h
+@@ -8,7 +8,7 @@
+ #define HDMI_EOTF_ST2084 2
+ #define HDMI_EOTF_HLG 3
+ 
+-#if HAVE_DRM
++#if __has_include( <drm_mode.h> )
+ #include <drm_mode.h>
+ #else
+ /**
+--- a/src/log.cpp
++++ b/src/log.cpp
+@@ -3,7 +3,6 @@
+ #include <cstring>
+ #include <cerrno>
+ 
+-#include <format>
+ 
+ #include "Utils/Process.h"
+ #include "Utils/Defer.h"
+@@ -53,8 +52,8 @@
+ struct LogConVar_t
+ {
+ 	LogConVar_t( LogScope *pScope, std::string_view psvName, LogPriority eDefaultPriority )
+-		: sName{ std::format( "log_{}", psvName ) }
+-		, sDescription{ std::format( "Max logging priority for the {} channel. Valid options are: [ silent, error, warning, debug, info ].", psvName ) }
++		: sName{ "log_" + std::string( psvName ) }
++		, sDescription{ "Max logging priority for the " + std::string( psvName ) + " channel. Valid options are: [ silent, error, warning, debug, info ]." }
+ 		, convar
+ 		{ sName, std::string( GetLogName( eDefaultPriority ) ), sDescription,
+ 			[ pScope ]( gamescope::ConVar<std::string> &cvar )
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -3,7 +3,6 @@
+ #include <X11/Xlib.h>
+ 
+ #include <cstdio>
+-#include <format>
+ #include <thread>
+ #include <mutex>
+ #include <vector>
+@@ -930,7 +929,7 @@
+ 					std::string_view value( strtok( nullptr, "=" ) );
+ 					if ( script.Manager().Gamescope().Convars.Base[name].valid() )
+ 					{
+-						auto override_script = std::format( "gamescope.convars.{}.value = {}", name, value );
++						auto override_script = "gamescope.convars." + std::string( name ) + ".value = " + std::string( value );
+ 						console_log.infof( "Overriding from environment variable: %s", override_script.c_str() );
+ 						script->script( override_script );
+ 					}
+@@ -1001,15 +1000,9 @@
+ 			gamescope::IBackend::Set<gamescope::CHeadlessBackend>();
+ 			break;
+ 
+-		case gamescope::GamescopeBackend::Wayland:
+-			gamescope::IBackend::Set<gamescope::CWaylandBackend>();
+-#if HAVE_SDL2
+-			if ( !GetBackend() )
+-				gamescope::IBackend::Set<gamescope::CSDLBackend>();
+-#endif
+-			break;
+ 		default:
+-			abort();
++			fprintf( stderr, "This gamescope is built with the headless backend only (--backend headless).\n" );
++			return 1;
+ 	}
+ 
+ 	if ( !GetBackend() )
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -21,7 +21,6 @@
+ sdl2_dep = dependency('SDL2', required: get_option('sdl2_backend'))
+ avif_dep = dependency('libavif', version: '>=1.0.0', required: get_option('avif_screenshots'))
+ pixman_dep = dependency('pixman-1')
+-udev_dep = dependency('libudev')
+ systemd_dep = dependency('libsystemd', required: false)
+ 
+ wlroots_dep = dependency(
+@@ -32,10 +31,10 @@
+     'default_library=static',
+     'examples=false',
+     'xwayland=enabled',
+-    'backends=libinput',
++    'backends=[]',
+     'renderers=[]',
+     'allocators=[]',
+-    'session=enabled',
++    'session=disabled',
+     'werror=false',
+   ],
+ )
+@@ -47,7 +46,6 @@
+   default_options: ['default_library=static'],
+ )
+ 
+-libdecor_dep = dependency('libdecor-0')
+ 
+ glsl_compiler = find_program('glslang', 'glslangValidator', native: true)
+ 
+@@ -109,7 +107,6 @@
+ 
+ src = [
+   'Backends/HeadlessBackend.cpp',
+-  'Backends/WaylandBackend.cpp',
+   'Utils/DirHelpers.cpp',
+   'Utils/TempFiles.cpp',
+   'Utils/Version.cpp',
+@@ -135,11 +132,9 @@
+   'backend.cpp',
+   'x11cursor.cpp',
+   'InputEmulation.cpp',
+-  'LibInputHandler.cpp',
+ ]
+ 
+ luajit_dep = dependency( 'luajit' )
+-libinput_dep = dependency('libinput', required: true)
+ 
+ gamescope_cpp_args = []
+ if drm_dep.found()
+@@ -162,6 +157,7 @@
+ 
+ gamescope_cpp_args += '-DHAVE_SYSTEMD=@0@'.format(systemd_dep.found().to_int())
+ gamescope_cpp_args += '-DHAVE_DRM=@0@'.format(drm_dep.found().to_int())
++gamescope_cpp_args += '-DHAVE_LIBDRM=1' # (the graphics card's render node, for any backend: rendervulkan.cpp)
+ gamescope_cpp_args += '-DHAVE_SDL2=@0@'.format(sdl2_dep.found().to_int())
+ gamescope_cpp_args += '-DHAVE_AVIF=@0@'.format(avif_dep.found().to_int())
+ gamescope_cpp_args += '-DHAVE_LIBCAP=@0@'.format(cap_dep.found().to_int())
+@@ -194,8 +190,7 @@
+ compiler_name = cc.get_id()
+ compiler_version = cc.version()
+ 
+-vcs_tag_cmd = ['git', 'describe', '--always', '--tags', '--dirty=+']
+-vcs_tag = run_command(vcs_tag_cmd, check: false).stdout().strip()
++vcs_tag = '3.17.4, headless only'
+ version_tag = vcs_tag + ' (' + compiler_name + ' ' + compiler_version + ')'
+ 
+ gamescope_version_conf = configuration_data()
+@@ -217,7 +212,7 @@
+       xkbcommon, thread_dep, sdl2_dep, wlroots_dep,
+       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
+       stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
+-      libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep, systemd_dep,
++      eis_dep, luajit_dep, pixman_dep, systemd_dep,
+     ],
+     install: true,
+     cpp_args: gamescope_cpp_args,
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -25,7 +25,7 @@
+ 
+ #include <drm_fourcc.h>
+ #include "hdmi.h"
+-#if HAVE_DRM
++#if HAVE_LIBDRM
+ #include "drm_include.h"
+ #endif
+ #include "wlr_begin.hpp"
+@@ -470,7 +470,7 @@
+ 		// (without an actual physical device)
+ 		vk_log.warnf( "physical device doesn't support VK_EXT_physical_device_drm" );
+ 	} else {
+-#if HAVE_DRM
++#if HAVE_LIBDRM
+ 		VkPhysicalDeviceDrmPropertiesEXT drmProps = {
+ 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+ 		};
+@@ -3044,7 +3044,7 @@
+ 	for ( size_t i = 0; i < sampledDRMFormats.len; i++ )
+ 	{
+ 		uint32_t fmt = sampledDRMFormats.formats[ i ].format;
+-#if HAVE_DRM
++#if HAVE_LIBDRM
+ 		char *name = drmGetFormatName(fmt);
+ 		vk_log.infof( "  %s (0x%" PRIX32 ")", name, fmt );
+ 		free(name);
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -164,7 +164,7 @@
+ static lut1d_t g_tmpLut1d;
+ static lut3d_t g_tmpLut3d;
+ 
+-extern int g_nDynamicRefreshHz;
++int g_nDynamicRefreshHz = 0; // (DRMBackend.cpp's)
+ 
+ bool g_bForceHDRSupportDebug = false;
+ extern float g_flInternalDisplayBrightnessNits;
+--- a/src/Utils/Process.cpp
++++ b/src/Utils/Process.cpp
+@@ -506,8 +506,18 @@
+ 
+     pid_t SpawnProcessInWatchdog( char **argv, bool bRespawn, std::function<void()> fnPreambleInChild )
+     {
++        // Beside this program, which is in no folder of $PATH.
++        static const std::string s_sReaper = []() -> std::string
++        {
++            char szSelf[ PATH_MAX ];
++            ssize_t nLength = readlink( "/proc/self/exe", szSelf, sizeof( szSelf ) );
++            std::string_view svSelf{ szSelf, nLength > 0 ? size_t( nLength ) : 0 };
++            size_t nSlash = svSelf.rfind( '/' );
++            return nSlash == svSelf.npos ? "gamescopereaper" : std::string( svSelf.substr( 0, nSlash + 1 ) ) + "gamescopereaper";
++        }();
++
+         std::vector<char *> args;
+-        args.push_back( (char *)"gamescopereaper" );
++        args.push_back( (char *)s_sReaper.c_str() );
+         if ( bRespawn )
+             args.push_back( (char *)"--respawn" );
+         args.push_back( (char *)"--" );
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -88,7 +88,7 @@
+ 
+ using namespace std::literals;
+ 
+-extern gamescope::ConVar<bool> cv_drm_debug_disable_explicit_sync;
++gamescope::ConVar<bool> cv_drm_debug_disable_explicit_sync( "drm_debug_disable_explicit_sync", false, "Force disable explicit sync on the DRM backend." ); // (DRMBackend.cpp's)
+ 
+ //#define GAMESCOPE_SWAPCHAIN_DEBUG
+ 
+@@ -513,6 +513,7 @@
+ 
+ static void wlserver_touch_associate_connector(struct wlserver_touch *touch)
+ {
++#if HAVE_DRM
+ 	if (touch->connector != nullptr) return;
+ 
+ 	// Heuristic to associate a monitor to a touch input device:
+@@ -544,6 +545,7 @@
+ 			connector->GetName(), connector->GetMake(), connector->GetModel(),
+ 			libinput_device_get_name(lidev));
+ 	}
++#endif
+ }
+ 
+ static void wlserver_handle_touch_down(struct wl_listener *listener, void *data)
+@@ -1508,8 +1510,8 @@
+ 	else
+ 	{
+ 		cv_overlay_unmultiplied_alpha = false;
+-		g_ColorMgmtLooks[ EOTF_Gamma22 ] = nullptr;
+-		g_ColorMgmtLooks[ EOTF_PQ ] = nullptr;
++		g_ColorMgmtLooks[ EOTF_Gamma22 ] = std::shared_ptr<lut3d_t>{};
++		g_ColorMgmtLooks[ EOTF_PQ ] = std::shared_ptr<lut3d_t>{};
+ 		g_ColorMgmt.pending.externalDirtyCtr++;
+ 		hasRepaint = true;
+ 	}
+@@ -1566,8 +1568,8 @@
+ static void gamescope_control_unset_look( struct wl_client *client, struct wl_resource *resource )
+ {
+ 	cv_overlay_unmultiplied_alpha = false;
+-	g_ColorMgmtLooks[ EOTF_Gamma22 ] = nullptr;
+-	g_ColorMgmtLooks[ EOTF_PQ ] = nullptr;
++	g_ColorMgmtLooks[ EOTF_Gamma22 ] = std::shared_ptr<lut3d_t>{};
++	g_ColorMgmtLooks[ EOTF_PQ ] = std::shared_ptr<lut3d_t>{};
+ 	g_ColorMgmt.pending.externalDirtyCtr++;
+ 	hasRepaint = true;
+ }

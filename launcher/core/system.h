@@ -28,9 +28,16 @@ std::vector<std::string> missing_cpu_features(); // this PC's (Windows: as the p
 struct Compiler {
     fs::path path;
     std::string name; // "clang++ 21.1.6"
+    bool own = false; // the kit's (kit_compiler)
 };
 
-// The C++ compiler the builder takes without --compiler: $CXX, else Clang
+// The compiler that comes with the kit (the AppImage's: tools/linux/kit.sh),
+// which the builder then takes whatever the PC has, or the one $TTT2_COMPILER
+// names in its place; none in a kit made for the PC's own.
+std::optional<Compiler> kit_compiler(const fs::path& kit);
+
+// The C++ compiler the builder takes without --compiler where the kit has
+// none of its own: $CXX, else Clang
 // (13 or newer: [[clang::musttail]]), else GCC 15 or newer, each as clang++
 // or g++ or by a versioned name (clang++-18). None, with the reason, when
 // there is none.
@@ -63,7 +70,7 @@ bool image_based(const Distro& distro);
 // can come from.
 std::string image_based_hint(const std::string& what);
 
-enum class Package { kCompiler, kPython, kNumpy, kPillow, kGamescope, kPactl, kMingw, kCurl };
+enum class Package { kCompiler, kPython, kNumpy, kPillow, kGamescope, kXwayland, kPactl, kMingw, kCurl };
 
 // The command that installs these packages on that distribution
 // ("sudo pacman -S --needed clang"); empty when its package manager is not
