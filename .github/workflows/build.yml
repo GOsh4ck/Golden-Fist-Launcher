@@ -252,7 +252,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.WORK }}/turnip
-          key: android-turnip-ndk${{ env.NDK_VERSION }}-${{ hashFiles('tools/android/turnip.sh') }}
+          key: android-turnip-ndk${{ env.NDK_VERSION }}-${{ hashFiles('tools/android/turnip.sh', 'tools/android/turnip-*.patch') }}
       - name: Turnip (tools/android/turnip.sh)
         # (kept: the library, its driver package and Mesa's licence, which the APK's NOTICE quotes)
         if: steps.turnip.outputs.cache-hit != 'true'
