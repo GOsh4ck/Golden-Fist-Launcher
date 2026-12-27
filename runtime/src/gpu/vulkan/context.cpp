@@ -3,6 +3,8 @@
 #include "cafe/layout.h"
 #include "cafe/runtime.h"
 #include "gpu/backend.h"
+#include "gpu/vulkan/guest_caches.h"
+#include "gpu/vulkan/guest_memory_type.h"
 #include "gpu/vulkan/memory_watch.h"
 #include "gpu/vulkan/nr.h"
 #include "gpu/vulkan/ray_needs.h"
@@ -113,28 +115,11 @@ MemoryWays memory_ways() {
 #endif
 }
 
-// A memory type for guest memory the device maps (placed or moved): cached
-// by the processor where the device has it (the title runs in it, and its
-// atomic and unaligned accesses are not sure to work on ARM64 otherwise).
-// (TTT2_GPU_FORCE=noncoherent, a test of the check in move_here: a type
-// the processor does not see coherently, where the device has one, so
-// that words written on one side are lost to the other; the check must
-// refuse it.)
-int guest_memory_type(const VkPhysicalDeviceMemoryProperties& memory, uint32_t bits) {
-    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (forced("noncoherent")) {
-        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-            if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & coherent) == VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-                return static_cast<int>(i);
-            }
-        }
-    }
-    for (const VkMemoryPropertyFlags flags : {coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coherent}) {
-        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-            if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) return static_cast<int>(i);
-        }
-    }
-    return -1;
+// The memory type of guest memory the device maps (guest_memory_type.h). Moved by hand, rather than none one the
+// processor does not cache.
+int guest_type(const VkPhysicalDeviceMemoryProperties& memory, uint32_t bits, bool uncached) {
+    const bool first = kByHandHere != ByHand::kNever && forced("noncoherent");
+    return guest_memory_type(memory, bits, uncached, first ? ByHand::kFirst : kByHandHere);
 }
 
 } // namespace
@@ -252,10 +237,11 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
         }
         const bool pushes = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !forced("sets");
         const bool imports = ways.import && has_extension(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-        const bool places = ways.place && has_extension(exts, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
-                            has_extension(exts, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
         VkPhysicalDeviceMemoryProperties types;
         vkGetPhysicalDeviceMemoryProperties(devices[i], &types);
+        const bool cached = guest_type(types, ~0u, false) >= 0;
+        const bool places = ways.place && has_extension(exts, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+                            has_extension(exts, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) && cached;
         // (Moved by hand only while guest memory is still empty, and not for
         // a driver drawing with the processor in this process, llvmpipe or
         // SwiftShader on Linux: it reads its memory through its own mapping,
@@ -268,10 +254,10 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
 #else
         const bool in_process = kind.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
 #endif
-        const bool moves = ways.move && early && !in_process && guest_memory_type(types, ~0u) >= 0;
+        const bool moves = ways.move && early && !in_process && guest_type(types, ~0u, true) >= 0;
         if (!imports && !places && !moves) {
             if (ways.import) missing += std::string(" ") + VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
-            if (ways.place) missing += std::string(" ") + VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
+            if (ways.place) missing += std::string(" ") + (cached ? VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME : "memory the processor caches");
             if (ways.move && early) missing += " host-visible coherent memory";
         }
         VkPhysicalDeviceFeatures features;
@@ -1068,12 +1054,15 @@ struct Range {
 };
 // MEM2 holds the title's data and heaps, MEM1 its fast memory; together
 // they hold every buffer the GPU reads.
+// (guest_caches.h.)
+constexpr const char* kByHand = ": the GPU shares no caches with the processor, they are written back by hand";
 constexpr Range kRanges[] = {{layout::kMem2Base, layout::kMem2End - layout::kMem2Base},
                              {layout::kMem1Base, layout::kMem1Size}};
 
 } // namespace
 
 void GuestMemory::init(Context& c) {
+    if (forced("noncoherent")) return apart(c);
     for (const Range& r : kRanges) {
         // Import the committed part from the region's start.
         uint32_t size = 0;
@@ -1123,6 +1112,27 @@ void GuestMemory::init(Context& c) {
     }
 }
 
+// TTT2_GPU_FORCE=noncoherent where the GPU imports guest memory (a computer's): a memory of its own instead, brought in
+// step with the title's by the same calls that do it on a phone (guest_caches.h).
+void GuestMemory::apart(Context& c) {
+    for (const Range& r : kRanges) {
+        Region region{r.base, r.size, {}};
+        region.buffer = c.create_buffer(r.size, kGuestUsage, kSeenByBoth, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        std::memset(region.buffer.mapped, 0, r.size);
+        regions_.push_back(region);
+    }
+    by_hand_ = true;
+    std::fprintf(stderr, "ttt2: GPU: TEST: guest memory kept apart from the GPU's, in step only by what is written back and dropped by hand\n");
+}
+
+void GuestMemory::keep_in_step(GuestCaches& caches) const {
+    if (!by_hand_) return;
+    caches.start();
+    for (const Region& r : regions_) {
+        if (r.buffer.mapped != nullptr) caches.simulate(r.base, r.size, r.buffer.mapped); // (apart())
+    }
+}
+
 void GuestMemory::place(Context& c) {
     for (const Range& r : kRanges) {
         Region region{r.base, r.size, {}};
@@ -1141,11 +1151,9 @@ void GuestMemory::place(Context& c) {
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.pNext = &flags;
         mai.allocationSize = r.size;
-        // Cached by the processor: the title runs in it, and its atomic and
-        // unaligned accesses are not sure to work on ARM64 otherwise.
-        mai.memoryTypeIndex = c.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        const int type = guest_type(c.memory, req.memoryTypeBits, false);
+        if (type < 0) fatal("Vulkan: the driver has no memory the processor caches for guest memory 0x%08X", r.base);
+        mai.memoryTypeIndex = static_cast<uint32_t>(type);
         VK_CHECK(vkAllocateMemory(c.device, &mai, nullptr, &region.buffer.memory));
         VK_CHECK(vkBindBufferMemory(c.device, region.buffer.buffer, region.buffer.memory, 0));
         VkMemoryMapPlacedInfoEXT at{VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT};
@@ -1164,10 +1172,13 @@ void GuestMemory::place(Context& c) {
         region.buffer.address = vkGetBufferDeviceAddress(c.device, &bai);
         region.buffer.size = r.size;
         if (memory_watched() != 0) living_memory().born(region.buffer.address, region.buffer.size);
-        std::fprintf(stderr, "ttt2: GPU: guest memory 0x%08X-0x%08X is the device's, mapped in place (memory type %u, flags 0x%X)\n",
-                     r.base, r.base + r.size - 1, mai.memoryTypeIndex, c.memory.memoryTypes[mai.memoryTypeIndex].propertyFlags);
+        const VkMemoryPropertyFlags kind = c.memory.memoryTypes[type].propertyFlags;
+        std::fprintf(stderr, "ttt2: GPU: guest memory 0x%08X-0x%08X is the device's, mapped in place (memory type %u, flags 0x%X)%s\n",
+                     r.base, r.base + r.size - 1, mai.memoryTypeIndex, kind, kept_by_hand(kind) ? kByHand : "");
         regions_.push_back(region);
+        by_hand_ = by_hand_ || kept_by_hand(kind);
     }
+    if (by_hand_) check_by_hand(c);
 }
 
 namespace {
@@ -1234,8 +1245,9 @@ struct ShaderCheck {
 };
 
 // `words` words at `host` (device address `device`): the first half the
-// processor's, the second the shader's.
-ShaderCheck check_by_shader(Context& c, uint32_t* host, VkDeviceAddress device, uint32_t words) {
+// processor's, the second the shader's. `by_hand`: the caches kept in step
+// as they are for the renderer's draws.
+ShaderCheck check_by_shader(Context& c, uint32_t* host, VkDeviceAddress device, uint32_t words, bool by_hand) {
     shaderc_compiler_t compiler = shaderc_compiler_initialize();
     shaderc_compile_options_t options = shaderc_compile_options_initialize();
     shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
@@ -1272,6 +1284,11 @@ ShaderCheck check_by_shader(Context& c, uint32_t* host, VkDeviceAddress device, 
         host[i] = static_cast<uint32_t>(i * 2654435761u);
         host[half + i] = kUnwritten;
     }
+    if (by_hand) {
+        write_back(host, VkDeviceSize{half} * 4);
+        write_back_and_drop(host + half, VkDeviceSize{half} * 4);
+        caches_written();
+    }
     run_once(c, [&](VkCommandBuffer cb) {
         host_barrier(cb);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -1280,6 +1297,10 @@ ShaderCheck check_by_shader(Context& c, uint32_t* host, VkDeviceAddress device, 
         vkCmdDispatch(cb, (half / 4 + 63) / 64, 1, 1);
         host_barrier(cb);
     });
+    if (by_hand) {
+        write_back_and_drop(host + half, VkDeviceSize{half} * 4);
+        caches_written();
+    }
     ShaderCheck check;
     check.words = half;
     for (uint32_t i = 0; i < half; ++i) {
@@ -1294,6 +1315,26 @@ ShaderCheck check_by_shader(Context& c, uint32_t* host, VkDeviceAddress device, 
 #endif
 
 } // namespace
+
+// Guest memory the GPU does not see through the processor's caches: before the title is loaded, whether writing them back
+// by hand is enough on this device, on the first MiB (a picture with holes in it would be the only word of it later).
+void GuestMemory::check_by_hand(Context& c) {
+#if !defined(_WIN32)
+    const Region& r = regions_.front();
+    constexpr uint32_t kChecked = 1u << 20;
+    auto* const words = static_cast<uint32_t*>(static_cast<void*>(guest_pointer(r.base)));
+    const ShaderCheck check = check_by_shader(c, words, r.buffer.address + r.offset, kChecked / 4, true);
+    std::memset(words, 0, kChecked);
+    if (check.written_unseen != 0 || check.read_otherwise != 0) {
+        fatal("Vulkan: this phone's GPU shares no memory with the processor that the game could run in: with the "
+              "processor's caches written back by hand, of %u words %u of the GPU's were not seen by the processor and %u "
+              "of the processor's not by the GPU",
+              check.words, check.written_unseen, check.read_otherwise);
+    }
+#else
+    (void)c;
+#endif
+}
 
 // Without VK_EXT_map_memory_placed the device's memory is mapped where the
 // driver likes: the mapping is moved onto the guest addresses with mremap,
@@ -1336,7 +1377,7 @@ void GuestMemory::move_here(Context& c) {
             VK_CHECK(vkCreateBuffer(c.device, &bci, nullptr, &region.buffer.buffer));
             VkMemoryRequirements req;
             vkGetBufferMemoryRequirements(c.device, region.buffer.buffer, &req);
-            const int type = guest_memory_type(c.memory, req.memoryTypeBits);
+            const int type = guest_type(c.memory, req.memoryTypeBits, true);
             if (type < 0) fatal("Vulkan: no host-visible coherent memory for guest memory 0x%08X", r.base);
             VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
             flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -1384,6 +1425,13 @@ void GuestMemory::move_here(Context& c) {
         // processor, the processor's writes copied by the GPU.
         constexpr VkDeviceSize kChecked = 0x10000;
         auto* words = static_cast<uint32_t*>(target);
+        const VkMemoryPropertyFlags kind = c.memory.memoryTypes[mai.memoryTypeIndex].propertyFlags;
+        const auto keep_in_step = [&] { // (guest_caches.h)
+            if (!kept_by_hand(kind)) return;
+            write_back_and_drop(words, kChecked);
+            caches_written();
+        };
+        keep_in_step();
         Buffer copy = c.create_buffer(kChecked, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         run_once(c, [&](VkCommandBuffer cb) {
@@ -1391,9 +1439,11 @@ void GuestMemory::move_here(Context& c) {
             vkCmdFillBuffer(cb, region.buffer.buffer, first, kChecked, 0x5A5A1234u);
             host_barrier(cb);
         });
+        keep_in_step();
         uint32_t fill_unseen = 0, copied_otherwise = 0;
         for (VkDeviceSize i = 0; i < kChecked / 4; i += 61) fill_unseen += words[i] != 0x5A5A1234u;
         for (VkDeviceSize i = 0; i < kChecked / 4; ++i) words[i] = static_cast<uint32_t>(i * 2654435761u);
+        keep_in_step();
         run_once(c, [&](VkCommandBuffer cb) {
             host_barrier(cb);
             const VkBufferCopy range{first, 0, kChecked};
@@ -1406,13 +1456,13 @@ void GuestMemory::move_here(Context& c) {
         // And by device address, as shaders reach it, on the first MiB (both
         // checks always run, so that a refusal says what each of them saw).
         const auto checked_words = static_cast<uint32_t>(std::min<VkDeviceSize>(r.size, 1u << 20) / 4);
-        const ShaderCheck shader = check_by_shader(c, words, region.buffer.address + first, checked_words);
+        const ShaderCheck shader = check_by_shader(c, words, region.buffer.address + first, checked_words, kept_by_hand(kind));
         if (fill_unseen != 0 || copied_otherwise != 0 || shader.written_unseen != 0 || shader.read_otherwise != 0) {
             fatal("Vulkan: guest memory 0x%08X moved into place is not what the GPU uses (memory type %u, flags 0x%X). "
                   "By transfers: %u of %llu words filled by the GPU not seen by the processor, %u of %llu of the "
                   "processor's copied otherwise. By a shader through the device address: of %u words, %u written "
                   "not seen by the processor, %u of the processor's read otherwise",
-                  r.base, mai.memoryTypeIndex, c.memory.memoryTypes[mai.memoryTypeIndex].propertyFlags, fill_unseen,
+                  r.base, mai.memoryTypeIndex, kind, fill_unseen,
                   static_cast<unsigned long long>((kChecked / 4 + 60) / 61), copied_otherwise,
                   static_cast<unsigned long long>(kChecked / 4), shader.words, shader.written_unseen,
                   shader.read_otherwise);
@@ -1420,10 +1470,11 @@ void GuestMemory::move_here(Context& c) {
         std::memset(target, 0, r.size); // (the title's .bss and heaps start as zeros; Vulkan promises nothing)
         std::fprintf(stderr,
                      "ttt2: GPU: guest memory 0x%08X-0x%08X is the device's, moved into place (memory type %u, flags "
-                     "0x%X; from %llu bytes into the allocation)\n",
-                     r.base, r.base + r.size - 1, mai.memoryTypeIndex, c.memory.memoryTypes[mai.memoryTypeIndex].propertyFlags,
-                     static_cast<unsigned long long>(first));
+                     "0x%X; from %llu bytes into the allocation)%s\n",
+                     r.base, r.base + r.size - 1, mai.memoryTypeIndex, kind, static_cast<unsigned long long>(first),
+                     kept_by_hand(kind) ? kByHand : "");
         regions_.push_back(region);
+        by_hand_ = by_hand_ || kept_by_hand(kind);
         return true;
     };
     for (const Range& r : kRanges) {

@@ -35,7 +35,8 @@
 # - Remove asks first (Keep focused; Escape, B and Keep keep them; Remove removes them once), by pointer, Enter and
 #   the pad, drilled in or not; a drill-in from a tile never lands on Remove; the quit question during a task keeps
 #   the drill-in; Forget 3DS Image leaves the focus on Choose 3DS Image..., never on Remove; Gon's look switch on one
-#   line with his whole panel in view at 1280x800, during a task too.
+#   line with his whole panel in view at 1280x800, during a task too;
+# - a game that ends with an error: why, in view on Home on a phone's screen, whichever button has the focus.
 # (Fighters in a file: fighters_file.sh.)
 set -u
 LAUNCHER=$1 STUB=$2 WORK=$3 PYTHON=$4
@@ -920,6 +921,23 @@ run "$h" installed "TTT2_STUB_CASE=$t3both" "TTT2_STUB_STATE=$h/stub-state.json"
 clean "$h"
 hasnt "$h" '@while-running .* failed'
 [ "$(grep -c '@while-running .* ok' "$h/out.txt")" = 7 ] || fail "$h: $(grep '@while-running' "$h/out.txt" | tr '\n' '|')"
+
+# A game that ends with an error: why is in view on Home, on a phone's screen too, with Play and with UPDATE there.
+for case in installed appimage-current; do
+    h=$(home "game-error-$case")
+    g="$h/Games/Tekken Tag Tournament 2"
+    cat > "$g/Tekken Tag Tournament 2" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in --dlss5-check|--precompile) exit 0 ;; esac
+printf 'ttt2: GPU: the name of one\nttt2: Vulkan: what it lacks\n' >&2
+exit 70
+SH
+    mkdir -p "$g/game"
+    run "$h" "$case" "PATH=$g:$PATH" "TTT2_LAUNCHER_TEST_ACTIONS=play;in-view:home/error0;quit" -- --size 1600x720 --scale 1.4
+    has "$h" '@test play failed The game stopped with an error (exit code 70)'
+    has "$h" '@test in-view:home/error0 ok'
+    hasnt "$h" '@audit failed'
+done
 
 if [ "$failures" -gt 0 ]; then
     echo "$failures failed (outputs in $WORK/*/out.txt)" >&2

@@ -41,6 +41,11 @@ bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns);
 // before the next submission executes. Any thread.
 void cpu_wrote(uint32_t address, uint32_t size);
 
+// The CPU is about to read guest memory the GPU wrote (DCInvalidateRange):
+// matters only where the GPU writes past the CPU's caches
+// (vulkan/guest_caches.h). Any thread.
+void cpu_reads(uint32_t address, uint32_t size);
+
 // Render targets the title reads with the CPU, beyond those the backend
 // copies to guest memory by itself (small ones at the title's size, as the
 // stage's exposure): while `bytes` is above 0, colour targets at the

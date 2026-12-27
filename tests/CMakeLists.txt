@@ -460,6 +460,13 @@ if(Vulkan_INCLUDE_DIRS)
     target_compile_features(ray_needs_test PRIVATE cxx_std_20)
     target_compile_options(ray_needs_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     add_test(NAME ray_needs_test COMMAND ray_needs_test)
+
+    # Which memory guest memory becomes (gpu/vulkan/guest_memory_type.h).
+    add_executable(guest_memory_type_test guest_memory_type_test.cpp)
+    target_include_directories(guest_memory_type_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+    target_compile_features(guest_memory_type_test PRIVATE cxx_std_20)
+    target_compile_options(guest_memory_type_test PRIVATE -Wall -Wextra)
+    add_test(NAME guest_memory_type_test COMMAND guest_memory_type_test)
 endif()
 
 # Neural rendering's test panel: its steps, keys and the line it prints (gpu/nr_panel.h).

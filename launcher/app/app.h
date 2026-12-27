@@ -212,6 +212,7 @@ private:
     void home_first_run(const ui::Box& crimson, const ui::Box& blue);
     void home_unfinished(const ui::Box& crimson, const ui::Box& blue);
     void home_preflight(const ui::Box& crimson, const ui::Box& blue);
+    void home_errors();
     void home_setup(const ui::Box& crimson, const ui::Box& blue); // Windows before Set Up Game
     void more_view();                                                 // Windows' More, drilled into from Home
     void more_describe();
@@ -459,6 +460,7 @@ private:
     std::string home_primary_; // Home's slab's id last drawn (Play, Update, Install, ...)
     double update_scroll_since_ = -1; // when UPDATE's parts came on the blue side (scrolled to for a moment)
     size_t update_parts_seen_ = 0;
+    std::string error_shown_; // the game's error Home has brought into view (home_errors)
     std::string pending_choose_;  // kChooseGame's purpose ("" install, "resume")
     fs::path slot_folder_;        // where the install goes (first run's second slot)
     std::string toast_title_, toast_text_;

@@ -11,6 +11,7 @@
 #include "cafe/sysmem.h"
 #include "gpu/backend.h"
 #include "gpu/dlss5.h"
+#include "gpu/gpu.h"
 
 #include <chrono>
 #include <cstdio>
@@ -77,9 +78,12 @@ GuestAddress guest_memset(GuestAddress dst, int32_t value, uint32_t size) {
 }
 
 // The host's caches are coherent with everything the runtime does, so cache
-// maintenance has no effect; zeroing still has to happen.
+// maintenance has no effect; zeroing still has to happen. But where the GPU
+// writes past them (gpu/vulkan/guest_caches.h), the title reads what it wrote
+// after asking for it here. (What the title writes back for the GPU, the
+// renderer does, for each draw.)
 void DCFlushRange(uint32_t, uint32_t) {}
-void DCInvalidateRange(uint32_t, uint32_t) {}
+void DCInvalidateRange(uint32_t address, uint32_t size) { gpu::cpu_reads(address, size); }
 void DCZeroRange(GuestAddress address, uint32_t size) {
     const uint32_t begin = address.value & ~31u;
     const uint32_t end = (address.value + size + 31) & ~31u;

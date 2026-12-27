@@ -267,8 +267,9 @@ attachment formats and blend state.
   of stream-out draws ends the rendering pass for a barrier, which a pass
   cannot hold, so the draws reading the output see all of it.
 - Ways around what a driver lacks (phones, the Android emulator), each
-  taken only then and named in a `ttt2: GPU: ways around` line; a PC's
-  GPU has everything and takes none (`TTT2_GPU_FORCE=sets,mremap,bc,streamout`
+  taken only then and named in a `ttt2: GPU: ways around` line (memory
+  kept in step by hand in the `guest memory` one); a PC's
+  GPU has everything and takes none (`TTT2_GPU_FORCE=sets,mremap,bc,streamout,noncoherent`
   forces them for tests, and `fullfloat` FSR 3's full-precision shaders).
   Without push descriptors, descriptor sets from pools per command-buffer slot, reset when its submission is done.
   Without host import and placed mapping (VK_EXT_map_memory_placed;
@@ -283,8 +284,30 @@ attachment formats and blend state.
   at start (`GuestMemory::move_here`) by transfer commands and by a
   compute shader reading and writing through the device address, as
   draws do (memory that loses those words stops the game there, with
-  what each check saw; `TTT2_GPU_FORCE=noncoherent` puts guest memory in
-  a type the processor does not see coherently, to test that it does).
+  what each check saw).
+  Without memory that the processor caches and the GPU sees through those
+  caches (`guest_memory_type.h`: Adreno GPUs whose kernel driver shares
+  none, kgsl without `ADRENO_IOCOHERENT`: the 610, the 702 and the 619 of
+  the Snapdragon 480 and 695), guest memory is cached and not coherent,
+  and kept in step by hand (`guest_caches.cpp`), as on the console: before
+  each draw what its shaders can read there (`Renderer::keep_in_step`: the
+  uniform blocks, buffers and vertices the constants name) is written back
+  (`dc cvac`), a line once per submission of the title; what a stream-out
+  draw writes is written back and dropped (`dc civac`); and what the title
+  reads of it, it asks for with `DCInvalidateRange`. The first MiB is
+  checked that way at start. No light by rays there. Uncached memory, the
+  other choice, is taken only for a moved mapping with nothing better (the
+  title then takes seconds for a picture; the GPU check refuses it).
+  `TTT2_GPU_FORCE=noncoherent` takes this way on a phone that has both. On
+  a PC it tests it: the GPU gets a memory of its own that holds only what
+  was written back for this submission, all else a pattern, and the title
+  a pattern where the GPU wrote until it asks. In a practice fight on
+  llvmpipe the pictures and the fighters' state were those of a run
+  without it, per frame 10.5 MB written back (0.1 MB of it changed since
+  the last time) and 2.8 MB given to stream-out in 6 submissions, no line
+  written by both sides; with the vertices left out the picture was black.
+  The time it takes is in the log (`MB of guest memory written back`). Not
+  yet run on such a phone.
   Without textureCompressionBC, BC1-5
   decoded by a compute shader of our own on upload into RGBA8, R8 or RG8
   (the hardware interpolates in more than 8 bits: up to 1/255 apart).

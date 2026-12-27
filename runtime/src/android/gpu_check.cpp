@@ -4,6 +4,7 @@
 // of GPU (written again here: that one is part of the game, built on the
 // phone later; keep the two alike): what is needed, what has a way around it
 // and which way the game would take. The game's own log names what it took.
+// Which memory the game would run in is one rule for both (gpu/vulkan/guest_memory_type.h).
 // What the light by rays needs is one list for both (gpu/vulkan/ray_needs.h);
 // its line, "Ray tracing on DEVICE: yes" or "Ray tracing on DEVICE: no, it
 // lacks WHAT", is read by the launcher (launcher/model/facts.cpp,
@@ -17,6 +18,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "gpu/vulkan/guest_memory_type.h"
 #include "gpu/vulkan/ray_needs.h"
 
 #include <algorithm>
@@ -107,11 +109,8 @@ bool check_device(VkPhysicalDevice physical, std::string& out) {
     vkGetPhysicalDeviceFeatures2(physical, &f2);
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
-    bool coherent = false;
-    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        coherent |= (memory.memoryTypes[i].propertyFlags & want) == want;
-    }
+    const int type = cafe::gpu::vk::guest_memory_type(memory, ~0u, true);
+    const bool cached = cafe::gpu::vk::guest_memory_type(memory, ~0u, false) >= 0;
 
     // What the game needs (context.cpp: without these the device is left out, or the game stops).
     std::string missing;
@@ -123,8 +122,11 @@ bool check_device(VkPhysicalDevice physical, std::string& out) {
     need(v13, "Vulkan 1.3");
     need(has(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME), "a swapchain (VK_KHR_swapchain)");
     const bool imports = has(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    const bool places = has(exts, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) && has(exts, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
-    need(imports || places || coherent, "a way to share the game's memory (host import, placed or host-visible memory)");
+    const bool places = has(exts, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+                        has(exts, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) && cached;
+    need(imports || places || type >= 0, "a way to share the game's memory (host import, placed or host-visible memory)");
+    // (Uncached, the game would start and take seconds for a picture. The launcher knows these words: gpu_summary.)
+    need(imports || cached || type < 0, "memory the processor caches and the GPU can use");
     need(v12 && f12.bufferDeviceAddress, "bufferDeviceAddress");
     need(v13 && f13.dynamicRendering, "dynamicRendering");
     need(v13 && f13.synchronization2, "synchronization2");
@@ -136,10 +138,15 @@ bool check_device(VkPhysicalDevice physical, std::string& out) {
     out += "Ways around what the driver lacks:\n";
     add(out, "  %-4s push descriptors%s\n", pushes ? "yes" : "no", pushes ? "" : " -> descriptor sets");
     add(out, "  %-4s guest memory shared in place%s\n", imports || places ? "yes" : "no",
-        imports    ? " (host import)"
-        : places   ? " (placed mapping)"
-        : coherent ? " -> the device's memory moved into place by hand"
-                   : "");
+        imports     ? " (host import)"
+        : places    ? " (placed mapping)"
+        : type >= 0 ? " -> the device's memory moved into place by hand"
+                    : "");
+    if (!imports && type >= 0) {
+        const bool by_hand = cafe::gpu::vk::kept_by_hand(memory.memoryTypes[type].propertyFlags);
+        add(out, "  %-4s the processor's caches shared with the GPU%s\n", cached && !by_hand ? "yes" : "no",
+            by_hand ? " -> written back by hand before each draw" : "");
+    }
     add(out, "  %-4s BC textures%s\n", f2.features.textureCompressionBC ? "yes" : "no",
         f2.features.textureCompressionBC ? "" : " -> decoded when loaded");
     add(out, "  %-4s stores in vertex shaders%s\n", f2.features.vertexPipelineStoresAndAtomics ? "yes" : "no",

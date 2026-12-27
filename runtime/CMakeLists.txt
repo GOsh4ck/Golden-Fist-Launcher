@@ -49,6 +49,7 @@ add_library(cafe_runtime OBJECT
     src/gpu/vulkan/context.cpp
     src/gpu/vulkan/draw.cpp
     src/gpu/vulkan/formats.cpp
+    src/gpu/vulkan/guest_caches.cpp
     src/gpu/vulkan/interpolate.cpp
     src/gpu/room_light.cpp
     src/gpu/studio.cpp

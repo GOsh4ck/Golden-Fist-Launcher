@@ -51,6 +51,7 @@
 #include "gpu/vulkan/camera_cut.h"
 #include "gpu/vulkan/context.h"
 #include "gpu/vulkan/formats.h"
+#include "gpu/vulkan/guest_caches.h"
 #include "gpu/vulkan/jobs.h"
 #include "gpu/vulkan/leave_out.h"
 #include "gpu/vulkan/nr.h"
@@ -543,6 +544,14 @@ private:
     void note_stream_writes(const StreamWrites& writes);
     void redirect_vertex_buffers(const ShaderModule* vs, latte::abi::DrawConstants& dc, const uint32_t* vb_address,
                                  uint32_t first, uint32_t last, bool stream_out_draw, GuestRanges& reads);
+    // The guest bytes [lo, hi) the fetches from vertex buffer `b` at `address` can read for the vertex indices
+    // first..last; false: any of it (then all).
+    static bool vertex_bytes(const latte::abi::Buffer& b, uint32_t address, uint32_t extent, uint32_t base_vertex,
+                             uint32_t first, uint32_t last, uint64_t& lo, uint64_t& hi);
+    // Before a draw where the GPU does not see the processor's caches (guest_caches.cpp).
+    void keep_in_step(const ShaderModule* vs, const ShaderModule* ps, const latte::abi::DrawConstants& dc,
+                      const uint32_t* vb_address, uint32_t first, uint32_t last, uint32_t written_buffers,
+                      const uint16_t* written_strides);
     void video_constants(const Registers& regs, const ShaderModule* vs, latte::abi::DrawConstants& dc);
     int copies_back_pending(const GuestRanges& ranges, const StreamWrites& writes) const;
     void forget_written(uint32_t address, uint64_t end);
@@ -1683,6 +1692,7 @@ private:
     bool tv_wide_ = false;
     Context ctx_;
     GuestMemory guest_;
+    GuestCaches caches_; // (on where the GPU does not see guest memory through the processor's)
     UploadRing ring_;
     uint64_t lost_blocks_ = 0; // uniform blocks read as zeros: in no buffer locate_bytes knows
     // Zeros, the address of an empty buffer in a draw's constants: shaders

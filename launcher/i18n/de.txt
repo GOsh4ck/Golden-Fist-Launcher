@@ -43,6 +43,7 @@ android.gpu_check_about = Was der Vulkan-Treiber dieses Telefons von dem bietet,
 android.gpu_check_failed = Die Prüfung konnte nicht laufen: GPU-Prüfung teilen sendet den Grund.
 android.gpu_check_none = Noch nicht ausgeführt: Enter führt sie aus.
 android.gpu_custom_failed = Der eigene Treiber {name} startet nicht ({why}): Das Spiel würde Automatisch nehmen.
+android.gpu_no_cached_memory = Das Spiel kann mit diesem Treiber nicht laufen: Er hat keinen Speicher, den Prozessor und GPU beide mit voller Geschwindigkeit nutzen können. Ohne ihn würde ein einziges Bild Sekunden dauern.
 android.gpu_no_vulkan = Kein Vulkan-Treiber hat geantwortet: Das Spiel kann auf diesem Telefon nicht laufen.
 android.gpu_takes_custom = Das Spiel nimmt den eigenen Treiber {driver}.
 android.gpu_takes_own_chosen = Das Spiel nimmt den Treiber des Telefons, gewählt oben unter Vulkan-Treiber.
