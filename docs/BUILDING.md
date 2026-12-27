@@ -124,6 +124,24 @@ the AppImage), needs LLD, `mksquashfs` and MinGW (for the kit's helpers;
 and downloads the AppImage runtime once (`--runtime-cache DIR` says where).
 The AppImage is for the kind of processor it is made on. The kit in it is
 compiled and started while it is made, so there is no cross-building.
+
+A release's AppImage also brings what adding fighters runs (Python with numpy and Pillow, and gamescope), so that a
+player need not install it. They are made once, in a folder of their own, and given to the script:
+
+```bash
+tools/linux/importer_tools.sh build-importer-tools
+launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit \
+    --importer-tools "build-importer-tools/importer-tools-$(uname -m)" \
+    "Golden_Fist_Launcher-$(uname -m).AppImage" build-appimage
+```
+
+`importer_tools.sh` downloads each source and package pinned to its SHA-256 (about 90 MB) and takes a few minutes. It
+needs Clang, LLD, Meson, Ninja, pkg-config, Bison, glslang, patch, curl and expat's headers. gamescope is built from its
+release with only its headless backend, against Debian 12's libraries (`tools/linux/debian.py`,
+`debian.lock.json`), whatever this PC has, so it starts on every system the launcher is for. Python is a build of
+python-build-standalone without the parts the importer does not use (`tools/linux/importer_python.py`).
+`--arch aarch64` makes an ARM64 PC's folder on an x86-64 one, and the other way round. Without `--importer-tools` the
+AppImage uses the player's own programs only.
 What the AppImage needs on a player's PC: [The AppImage](LAUNCHER.md#the-appimage).
 
 ## The Windows launcher

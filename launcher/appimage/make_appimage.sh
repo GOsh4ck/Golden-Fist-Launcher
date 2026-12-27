@@ -4,7 +4,8 @@
 # packed with the AppImage type 2 runtime. Nothing of the game is in it: the
 # game program is built on the player's PC from their own .wua.
 #
-#   launcher/appimage/make_appimage.sh [--kit DIR] [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR
+#   launcher/appimage/make_appimage.sh [--kit DIR] [--importer-tools DIR] [--runtime-cache DIR] [--without-helpers]
+#                                      OUTPUT BUILD_DIR
 #
 # It is for PCs of the kind it is made on: x86-64 or ARM64.
 #
@@ -22,6 +23,11 @@
 # --without-helpers  without MinGW: the kit then lacks t7helper.exe and
 #             t8helper.exe, which a release has (the importer builds them on a
 #             PC that has MinGW)
+# --importer-tools DIR  what adding fighters runs, for players who cannot
+#             install it (SteamOS, Bazzite, Silverblue): Python with numpy and
+#             Pillow, and gamescope, as tools/linux/importer_tools.sh makes
+#             them (its importer-tools-ARCH folder). A release has them;
+#             without it, the importer uses the player's own only
 # (--ui sdl, the only interface since the GTK one is gone, is still taken.)
 #
 # The launcher (launcher/app's ttt2-launcher) has SDL 3 built in
@@ -86,13 +92,14 @@ case $machine in
 esac
 
 usage() {
-    echo "usage: $0 [--kit DIR] [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR"
+    echo "usage: $0 [--kit DIR] [--importer-tools DIR] [--runtime-cache DIR] [--without-helpers] OUTPUT BUILD_DIR"
 }
 
 cache=${TTT2_APPIMAGE_CACHE:-}
 ui=sdl
 helpers=1
 kit=
+importer_tools=
 while [ $# -gt 0 ]; do
     case $1 in
         --ui)
@@ -124,6 +131,15 @@ while [ $# -gt 0 ]; do
             ;;
         --without-helpers)
             helpers=
+            shift
+            ;;
+        --importer-tools)
+            [ $# -ge 2 ] || die "--importer-tools needs a folder"
+            importer_tools=$2
+            shift 2
+            ;;
+        --importer-tools=*)
+            importer_tools=${1#*=}
             shift
             ;;
         -h | --help)
@@ -160,6 +176,12 @@ if [ -n "$kit" ]; then
     [ -x "$kit/toolchain/bin/clang" ] && [ -s "$kit/NOTICE" ] || die "$kit is not a kit with its own compiler (tools/linux/kit.sh)"
     [ "$(cat "$kit/VERSION")" = "$(sed -n 's/^set(TTT2_LAUNCHER_VERSION \([0-9.]*\))$/\1/p' "$repo/launcher/builder/CMakeLists.txt")-$(git -C "$repo" rev-parse --short=12 HEAD)" ] ||
         die "$kit is $(cat "$kit/VERSION"), not this commit's: make it again (tools/linux/kit.sh)"
+fi
+if [ -n "$importer_tools" ]; then
+    importer_tools=$(realpath -e -- "$importer_tools") || die "$importer_tools is not there"
+    for file in lib/python/bin/python3 lib/tools/gamescope licenses; do
+        [ -e "$importer_tools/$file" ] || die "$importer_tools has no $file: make it with tools/linux/importer_tools.sh"
+    done
 fi
 # (The compile flags below are a list split at spaces.)
 case $repo$build in
@@ -366,6 +388,39 @@ if [ -n "$kit" ]; then kit_ini=(); fi # (it names none: all are in the kit)
 for program in "$appdir/usr/bin/ttt2-launcher" "${kit_programs[@]}" "${kit_ini[@]}"; do
     release_check_libraries "$program" "${known_libraries[@]}"
 done
+
+# The importer's own programs, with the same demands: they start on any
+# processor of their kind and with the oldest distributions' libraries, and
+# need no library but those and their own. (Python's packages and OpenSSL
+# choose between code for several processors as they start, AVX-512 among it:
+# only the mark that stops a program from starting is looked for there.)
+if [ -n "$importer_tools" ]; then
+    lib=$appdir/usr/lib/ttt2
+    cp -a "$importer_tools/lib/python" "$importer_tools/lib/tools" "$lib/"
+    mkdir -p "$appdir/usr/share/licenses/ttt2-launcher/licenses"
+    cp -a "$importer_tools/licenses" "$appdir/usr/share/licenses/ttt2-launcher/licenses/importer-tools"
+    found=$(cd "$lib/tools" && find . -mindepth 1 ! -name gamescope ! -name gamescopereaper)
+    [ -z "$found" ] || die "$importer_tools/lib/tools holds what the importer does not run: $found"
+    release_check_importer_licenses "$appdir/usr/share/licenses/ttt2-launcher/licenses/importer-tools"
+    release_check_processor "$lib/tools"
+    if [ "$machine" = aarch64 ]; then release_check_alignment "$lib/python"; else release_check_isa_level "$lib/python"; fi
+    own=$(find "$lib/python" -name '*.so*' -printf '%f ')
+    find "$lib/tools" "$lib/python/bin" "$lib/python/lib" -type f \( ! -path "$lib/python/lib/*" -o -name '*.so*' \) |
+        while IFS= read -r program; do
+            release_check_versions "$program"
+            # shellcheck disable=SC2086
+            release_check_libraries "$program" libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libutil.so.1 librt.so.1 libz.so.1 \
+                "$release_loader" libgcc_s.so.1 libstdc++.so.6 $own
+        done || exit 1
+    env -i "$lib/tools/gamescope" --version >/dev/null 2>&1 || die "the importer's gamescope does not start"
+    said=$(env -i HOME="$build" PYTHONDONTWRITEBYTECODE=1 "$lib/python/bin/python3" "$repo/tools/characters/launcher.py" status) ||
+        die "the importer does not start with its own Python"
+    for word in '"numpy": true' '"pillow": true'; do
+        [[ $said == *"$word"* ]] || die "the importer's own Python lacks a package ($word is not in its status)"
+    done
+else
+    echo "make_appimage.sh: without the importer's own Python and gamescope (--importer-tools)" >&2
+fi
 
 # What an older launcher asks a new AppImage before it puts it in its place:
 # its version, answered without a display (or anything of SDL), exactly.

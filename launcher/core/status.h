@@ -125,7 +125,8 @@ struct ImporterStatus {
     bool packages_gettable = false;
     uint64_t packages_size = 0;
     std::string packages_error;
-    std::string gamescope, pactl; // their paths, empty when missing
+    std::string gamescope, pactl; // the player's own, or what the launcher has for them; empty when missing
+    bool xwayland_missing = false; // the launcher's gamescope needs the system's Xwayland, which is not there
     std::string helper;           // "prebuilt", "mingw", or empty: no way to make Tekken 7's helper
     std::string tekken8_helper;   // the same for Tekken 8's helper
     std::string cc;               // the C compiler Tekken 8's import builds two small parts with, empty: none

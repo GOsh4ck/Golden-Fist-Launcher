@@ -185,6 +185,7 @@ chars.need_numpy = numpy for Python
 chars.need_pactl = pactl (a silent sound output for it)
 chars.need_pactl_both = pactl (a silent sound output for them)
 chars.need_pillow = Pillow for Python
+chars.need_xwayland = Xwayland (gamescope runs {games} in it)
 chars.newer[one] = {n} character was made by a newer version of Golden Fist Launcher and is not in the game: update it, then the game, to play them.
 chars.newer[other] = {n} characters were made by a newer version of Golden Fist Launcher and are not in the game: update it, then the game, to play them.
 chars.newer_main_explain = Main has an update for them: it comes with the next release.

@@ -14,7 +14,7 @@ namespace launcher::model {
 
 // ---------------------------------------------------------------- Linux's commands
 
-std::map<std::string, std::string> importer_environment(const fs::path& kit,
+std::map<std::string, std::string> importer_environment(const fs::path& kit, const fs::path& python,
                                                         const std::function<bool(const fs::path&)>& exists) {
     // (The importer may be read-only, as in the AppImage: no bytecode files next to it.)
     std::map<std::string, std::string> env = {{"PYTHONUNBUFFERED", "1"}, {"PYTHONDONTWRITEBYTECODE", "1"}};
@@ -24,6 +24,15 @@ std::map<std::string, std::string> importer_environment(const fs::path& kit,
     if (exists(kit / "native/decimate.so")) env["TTT2_NATIVE_DECIMATE"] = path_utf8(kit / "native/decimate.so");
     if (exists(kit / "native/oodle.so")) env["TTT2_NATIVE_OODLE"] = path_utf8(kit / "native/oodle.so");
     if (exists(kit / "native/oodle_helper")) env["TTT2_NATIVE_OODLE_HELPER"] = path_utf8(kit / "native/oodle_helper");
+    // What an AppImage has beside its kit (tools/linux/importer_tools.sh): gamescope, for a player without one
+    // (ttt2char/hidden.py), and Python, which the player's own packages and Python settings are not for. (An empty
+    // variable is none to Python; Proton, itself a Python program, gets the same and needs none of them.)
+    const fs::path beside = kit.parent_path();
+    if (const fs::path gamescope = beside / "tools/gamescope"; exists(gamescope)) env["TTT2_GAMESCOPE"] = path_utf8(gamescope);
+    if (!kit.empty() && python == beside / "python/bin/python3") {
+        env["PYTHONHOME"] = env["PYTHONPATH"] = "";
+        env["PYTHONNOUSERSITE"] = "1";
+    }
     return env;
 }
 

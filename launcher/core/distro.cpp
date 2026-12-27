@@ -111,6 +111,7 @@ std::string install_command(const Distro& distro, const std::vector<Package>& pa
         {Package::kNumpy, {"python-numpy", "python3-numpy", "python3-numpy", "python3-numpy"}},
         {Package::kPillow, {"python-pillow", "python3-pil", "python3-pillow", "python3-Pillow"}},
         {Package::kGamescope, {"gamescope", "gamescope", "gamescope", "gamescope"}},
+        {Package::kXwayland, {"xorg-xwayland", "xwayland", "xorg-x11-server-Xwayland", "xwayland"}},
         {Package::kPactl, {"libpulse", "pulseaudio-utils", "pulseaudio-utils", "pulseaudio-utils"}},
         {Package::kMingw, {"mingw-w64-gcc", "gcc-mingw-w64-x86-64", "mingw64-gcc", "mingw64-cross-gcc"}},
         {Package::kCurl, {"curl", "curl", "curl", "curl"}},

@@ -45,6 +45,15 @@ SETS = {
         'libgles2', 'libglx-dev', 'libffi-dev', 'libffi8', 'libglib2.0-0', 'libglib2.0-dev'],
     # The Vulkan loader, for its name and the names of its functions: the game links the player's own.
     'vulkan': ['libvulkan1'],
+    # What gamescope is built with (importer_tools.sh), beside 'c': GCC's C++ library, and the X libraries, libffi and
+    # LuaJIT, whose static libraries go into it. (Vulkan's loader is the player's: only its name is read.)
+    'gamescope': [
+        'libgcc-12-dev', 'libgcc-s1', 'libstdc++-12-dev', 'libstdc++6', 'x11proto-dev', 'xtrans-dev', 'libx11-dev',
+        'libxau-dev', 'libxdmcp-dev', 'libxcb1-dev', 'libxcb-composite0-dev', 'libxcb-ewmh-dev', 'libxcb-icccm4-dev',
+        'libxcb-render0-dev', 'libxcb-res0-dev', 'libxcb-shape0-dev', 'libxcb-shm0-dev', 'libxcb-xfixes0-dev',
+        'libxcomposite-dev', 'libxcursor-dev', 'libxdamage-dev', 'libxext-dev', 'libxfixes-dev', 'libxi-dev',
+        'libxmu-dev', 'libxmu-headers', 'libxrender-dev', 'libxres-dev', 'libxt-dev', 'libice-dev', 'libsm-dev',
+        'libxtst-dev', 'libxxf86vm-dev', 'libffi-dev', 'libffi8', 'libluajit-5.1-dev', 'libvulkan-dev', 'libvulkan1'],
 }
 
 

@@ -237,6 +237,13 @@ each updates itself to the same one of a newer release. It opens the display's
 and sound's libraries when it starts, and so does the game program it builds,
 which needs no more than glibc and the Vulkan loader. How the AppImage is made: [Building from source](BUILDING.md#the-appimage).
 
+What adding fighters runs is in it too, for systems where nothing can be installed (SteamOS, Bazzite, Fedora
+Silverblue): Python with numpy and Pillow, and gamescope, which runs Tekken 7 and Tekken 8 hidden. Your own gamescope
+and `pactl` are used first where you have them; without `pactl` the launcher makes the silent sound output itself,
+through the system's `libpulse.so.0`. The gamescope in the AppImage needs three things of the system: Xwayland (when
+it is missing, the Fighters screen says so), the graphics card's Vulkan driver and Vulkan's loader. The Python in it
+reads none of your own Python packages or settings; to use another one, start the launcher with `TTT2_PYTHON` naming it.
+
 ### Updates
 
 The AppImage updates itself. When it starts, and when its window is back in

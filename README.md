@@ -176,8 +176,8 @@ The `.exe` is not code-signed, so Windows Defender may flag a new release by gue
     brings its own (Turnip). The app carries everything it needs to build the game; the game then plays from your
     `.wua` where it is, without a copy.
 - **For the added fighters (optional)**: Tekken 7 and/or Tekken 8 for PC on Steam, started once from Steam, with
-  Steam running. Only fighters your Steam account owns are added. On Linux, also gamescope and Python 3
-  ([details](docs/ADDING_FIGHTERS.md#what-you-need)); on a 64-bit ARM computer or an Android phone, import them from a
+  Steam running. Only fighters your Steam account owns are added. On Linux the AppImage brings the programs this takes
+  (Python 3 and gamescope; [details](docs/ADDING_FIGHTERS.md#what-you-need)); on a 64-bit ARM computer or an Android phone, import them from a
   file exported on an x86-64 PC ([how](docs/LAUNCHER.md#fighters-on-another-computer)). For Gon: your Tekken 3 (Europe) disc image, and optionally a
   decrypted image of his 3DS game ([details](docs/ADDING_FIGHTERS.md#gon-from-tekken-3)).
 

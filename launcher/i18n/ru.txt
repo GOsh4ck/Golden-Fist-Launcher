@@ -188,6 +188,7 @@ chars.need_numpy = numpy для Python
 chars.need_pactl = pactl (беззвучный аудиовыход для игры)
 chars.need_pactl_both = pactl (беззвучный аудиовыход для игр)
 chars.need_pillow = Pillow для Python
+chars.need_xwayland = Xwayland (gamescope запускает в нём {games})
 chars.newer[few] = {n} персонажа созданы более новой версией Golden Fist Launcher и не входят в игру: обновите лаунчер, затем игру, чтобы играть за них.
 chars.newer[many] = {n} персонажей созданы более новой версией Golden Fist Launcher и не входят в игру: обновите лаунчер, затем игру, чтобы играть за них.
 chars.newer[one] = {n} персонаж создан более новой версией Golden Fist Launcher и не входит в игру: обновите лаунчер, затем игру, чтобы играть за него.

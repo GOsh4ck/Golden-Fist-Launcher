@@ -148,7 +148,9 @@ bool of_this_os(const Caps& caps, const std::string& id);
 // "shaders", "import", "remove", "export", "import-file"), "" for one Windows has none for.
 const char* worker_action(TaskKind kind);
 
-std::map<std::string, std::string> importer_environment(const fs::path& kit,
+// What the importer's Python is started with: the kit's parts, and the launcher's own gamescope beside the kit (an
+// AppImage's: the importer uses it where the player has none); for the Python that is there too, nothing of the player's.
+std::map<std::string, std::string> importer_environment(const fs::path& kit, const fs::path& python,
                                                         const std::function<bool(const fs::path&)>& exists);
 
 // What Effect::kChooseCopy's and kChooseFolder's text says for a file of fighters: the one to import, the folder a

@@ -141,6 +141,7 @@ void test_status() {
     check(s->python_version == "3.14.0" && s->numpy && !s->pillow, "status: python");
     check(!s->packages_gettable && s->packages_size == 0, "status: no \"packages\": not gettable");
     check(s->gamescope == "/usr/bin/gamescope" && s->pactl.empty() && s->helper == "prebuilt", "status: tools");
+    check(!s->xwayland_missing, "status: Xwayland is only asked for with the launcher's own gamescope");
     check(s->steam_installed && !s->steam_running, "status: steam");
     check(s->tekken7_usable() && s->tekken7_path == "/s/steamapps/common/TEKKEN 7", "status: tekken 7");
     check(s->packs_folder == "/d/ttt2/characters", "status: packs folder");
@@ -184,7 +185,7 @@ void test_status() {
     // Tekken 8 with a stand-in Reina.
     const auto both = parse_status(R"({
         "tools": {"gamescope": "/usr/bin/gamescope", "pactl": "/usr/bin/pactl", "helper": "prebuilt",
-                  "tekken8_helper": "mingw", "cc": "/usr/bin/gcc"},
+                  "tekken8_helper": "mingw", "cc": "/usr/bin/gcc", "xwayland_missing": true},
         "steam": {"installed": true, "running": true},
         "tekken7": {"found": true, "path": "/l/TEKKEN 7", "error": "Tekken 7 has not run with Proton yet",
                     "readable": true},
@@ -199,8 +200,9 @@ void test_status() {
                       "partial_subtitles": true},
                      {"name": "josie", "display": "Josie Rizal", "dlc": null, "installed": true,
                       "moveset_saved": true, "subtitles_saved": false, "partial_subtitles": true}]})");
-    check(both && both->tekken8_helper == "mingw" && both->helper == "prebuilt" && both->cc == "/usr/bin/gcc",
-          "status both: each game's helper, the C compiler");
+    check(both && both->tekken8_helper == "mingw" && both->helper == "prebuilt" && both->cc == "/usr/bin/gcc" &&
+              both->xwayland_missing,
+          "status both: each game's helper, the C compiler, no Xwayland");
     check(both && !both->tekken7_usable() && both->tekken7_readable && both->readable(kTekken7) &&
               both->found(kTekken7),
           "status both: Tekken 7 readable, not usable");

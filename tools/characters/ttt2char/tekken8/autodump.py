@@ -63,7 +63,7 @@ import struct
 import subprocess
 import time
 
-from .. import signals
+from .. import hidden, signals
 from ..tekken7 import autodump as t7
 from ..tekken7.autodump import (DumpError, steams, steam_running, _text, _libraries, _processes, _ancestors, _cmdline,
                                 _same_folder, _new_tag, _owner_alive, _kill, _wait_gone, _wineserver_kill, _pactl,
@@ -666,10 +666,10 @@ class Session:
     tekken7/autodump.py's Session). close() ends it, and only what it started."""
 
     def __init__(self, t8, helper_exe, run, with_game):
-        for tool in ('gamescope', 'pactl') if with_game else ('gamescope',):
-            if shutil.which(tool) is None:
-                raise DumpError('Tekken 8 runs hidden in gamescope, with its sound sent to a silent output (pactl, of '
-                                'PipeWire or PulseAudio): install %s with your distribution\'s packages' % tool)
+        missing = hidden.missing(with_sound=with_game)
+        if missing:
+            raise DumpError('Tekken 8 runs hidden in gamescope, with its sound sent to a silent output (pactl, of '
+                            'PipeWire or PulseAudio): install %s with your distribution\'s packages' % missing)
         self.t8, self.run, self.closed = t8, run, False
         self.lock = self.gamescope = self.helper = self.sink_module = None
         self.tag = _new_tag()
@@ -709,10 +709,11 @@ class Session:
                    PROTON=os.path.join(t8.proton, 'proton'), T8DIR=t8.game, RUN=run, SINK=SINK, PORT=str(self.port),
                    SECRET=self.secret, WITH_GAME='1' if with_game else '0')
         env[SESSION_TAG] = self.tag
+        env.update(hidden.environment())
         with open(os.path.join(run, 'gamescope.log'), 'w') as log:
             self.gamescope = subprocess.Popen(
-                ['gamescope', '--backend', 'headless', '-W', '1280', '-H', '720', '-w', '1280', '-h', '720', '-r', '60',
-                 '--', inside], env=env, stdout=log, stderr=subprocess.STDOUT)
+                [hidden.gamescope(), '--backend', 'headless', '-W', '1280', '-H', '720', '-w', '1280', '-h', '720',
+                 '-r', '60', '--', inside], env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def wait_game(self, timeout=START_TIMEOUT):
         end = time.time() + timeout

@@ -105,16 +105,32 @@ jobs:
       - name: Install build dependencies
         # (openssl-3: make_appimage.sh's own configuration; lld, squashfs-tools: make_appimage.sh; llvm, perl:
         # tools/linux/kit.sh; wine: the .exe's tests; librsvg: rsvg-convert draws the .exe's icon, without it the
-        # .exe has none, as 0.9.0's)
+        # .exe has none, as 0.9.0's; meson, glslang, expat: tools/linux/importer_tools.sh)
         run: >-
           pacman -Syu --noconfirm --needed git cmake ninja clang lld llvm perl gcc python
           python-numpy python-pillow zstd zlib openssl openssl-3 vulkan-headers
           vulkan-icd-loader sdl3 shaderc mingw-w64-gcc squashfs-tools wine curl librsvg
           libx11 libxext libxrandr libxcursor libxfixes libxi libxss libxtst
           libxkbcommon wayland wayland-protocols libdecor libpulse pipewire
-          alsa-lib systemd-libs dbus mesa
+          alsa-lib systemd-libs dbus mesa meson glslang expat
       - uses: actions/checkout@v6
       - run: python tools/setup_deps.py --launcher --windows
+      - name: Kept programs of the importer (Python with numpy and Pillow, gamescope)
+        id: importer-tools
+        uses: actions/cache/restore@v6
+        with:
+          path: build-importer-tools/importer-tools-x86_64
+          key: importer-tools-x86_64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
+      - name: The importer's programs (tools/linux/importer_tools.sh)
+        # (about 3 minutes; kept in the cache under the hash of what they are made from)
+        if: steps.importer-tools.outputs.cache-hit != 'true'
+        shell: bash
+        run: tools/linux/importer_tools.sh build-importer-tools
+      - if: steps.importer-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build-importer-tools/importer-tools-x86_64
+          key: ${{ steps.importer-tools.outputs.cache-primary-key }}
       - name: Which compiler
         id: key
         run: echo "key=$(tools/linux/toolchain.sh --key)" >> "$GITHUB_OUTPUT"
@@ -151,7 +167,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p build-release
-          launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit build-release/Golden_Fist_Launcher-x86_64.AppImage build-appimage
+          launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit \
+            --importer-tools build-importer-tools/importer-tools-x86_64 \
+            build-release/Golden_Fist_Launcher-x86_64.AppImage build-appimage
           launcher/appimage/release_checks.sh --launcher build-appimage/AppDir/usr/bin/ttt2-launcher
           # What an old launcher asks the new AppImage before it switches to it (here without FUSE).
           version=$(sed -n 's/^set(TTT2_LAUNCHER_VERSION \([0-9.]*\))$/\1/p' launcher/builder/CMakeLists.txt)
@@ -215,7 +233,8 @@ jobs:
     container: fedora:43
     steps:
       - name: Install build dependencies
-        # (mingw64-gcc: the kit's t7helper.exe and t8helper.exe, Windows programs as on x86-64)
+        # (mingw64-gcc: the kit's t7helper.exe and t8helper.exe, Windows programs as on x86-64; meson and what follows
+        # it: tools/linux/importer_tools.sh)
         run: >-
           dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang lld llvm gcc-c++ python3
           python3-numpy python3-pillow libzstd-devel zlib-ng-compat-devel openssl-devel vulkan-headers
@@ -224,7 +243,7 @@ jobs:
           libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel wayland-protocols-devel libdecor-devel
           pulseaudio-libs-devel pipewire-devel alsa-lib-devel systemd-devel dbus-devel dbus-daemon mesa-libGL-devel
           mesa-libEGL-devel mesa-libgbm-devel which file diffutils findutils procps-ng binutils
-          perl make zstd
+          perl make zstd meson glslang bison patch expat-devel pkgconf-pkg-config tar xz
       - uses: actions/checkout@v6
       - run: python3 tools/setup_deps.py --launcher --windows
       - name: Configure Linux build
@@ -235,6 +254,22 @@ jobs:
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_FLAGS=-fPIE -DCMAKE_CXX_FLAGS=-fPIE -DCMAKE_EXE_LINKER_FLAGS=-pie
       - run: cmake --build build-linux --parallel 4
       - run: ctest --test-dir build-linux --output-on-failure --timeout 180 --parallel 4
+      - name: Kept programs of the importer (Python with numpy and Pillow, gamescope)
+        id: importer-tools
+        uses: actions/cache/restore@v6
+        with:
+          path: build-importer-tools/importer-tools-aarch64
+          key: importer-tools-aarch64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
+      - name: The importer's programs (tools/linux/importer_tools.sh)
+        # (about 3 minutes; kept in the cache under the hash of what they are made from)
+        if: steps.importer-tools.outputs.cache-hit != 'true'
+        shell: bash
+        run: tools/linux/importer_tools.sh build-importer-tools
+      - if: steps.importer-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build-importer-tools/importer-tools-aarch64
+          key: ${{ steps.importer-tools.outputs.cache-primary-key }}
       - name: Which compiler
         id: key
         run: echo "key=$(tools/linux/toolchain.sh --key)" >> "$GITHUB_OUTPUT"
@@ -271,7 +306,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p build-release
-          launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit build-release/Golden_Fist_Launcher-aarch64.AppImage build-appimage
+          launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit \
+            --importer-tools build-importer-tools/importer-tools-aarch64 \
+            build-release/Golden_Fist_Launcher-aarch64.AppImage build-appimage
           launcher/appimage/release_checks.sh --launcher build-appimage/AppDir/usr/bin/ttt2-launcher
           # What an older launcher asks the new AppImage before it switches to it (here without FUSE).
           version=$(sed -n 's/^set(TTT2_LAUNCHER_VERSION \([0-9.]*\))$/\1/p' launcher/builder/CMakeLists.txt)

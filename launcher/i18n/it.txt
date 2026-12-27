@@ -186,6 +186,7 @@ chars.need_numpy = numpy per Python
 chars.need_pactl = pactl (un'uscita audio muta per il gioco)
 chars.need_pactl_both = pactl (un'uscita audio muta per i giochi)
 chars.need_pillow = Pillow per Python
+chars.need_xwayland = Xwayland (gamescope vi esegue {games})
 chars.newer[many] = {n} personaggi provengono da una versione più recente di Golden Fist Launcher e non sono nel gioco: aggiorna il launcher e poi il gioco per usarli.
 chars.newer[one] = {n} personaggio proviene da una versione più recente di Golden Fist Launcher e non è nel gioco: aggiorna il launcher e poi il gioco per usarlo.
 chars.newer[other] = {n} personaggi provengono da una versione più recente di Golden Fist Launcher e non sono nel gioco: aggiorna il launcher e poi il gioco per usarli.

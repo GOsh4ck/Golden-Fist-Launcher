@@ -3312,7 +3312,10 @@ stance's open left hand).
 fighter's moveset is readable only once the game has loaded it, so the game
 runs, unseen and untouched: Proton inside gamescope's headless backend, its
 sound sent to a silent sink of its own (it does not start without an audio
-device). A small Windows program built with MinGW runs in the game's prefix
+device). `ttt2char/hidden.py` says which programs those are: the player's own
+gamescope and `pactl`, else the gamescope the launcher names in
+`$TTT2_GAMESCOPE` and `ttt2char/pulse.py`, which sends PulseAudio's three
+requests (load, list and unload a module) through the system's `libpulse.so.0`. A small Windows program built with MinGW runs in the game's prefix
 (served over a localhost socket that wants a per-run secret: Proton's
 launcher passes no stdin or stdout on). It asks Steam, as the game does,
 which DLC the player owns (only owned fighters are dumped), and it calls
@@ -3980,7 +3983,22 @@ Game builds the project itself with a pinned LLVM-MinGW,
   the app id `io.github.petexy.TekkenTag2UltimateEdition` (the bus name, the
   menu entry, the icon).
 
-**The AppImage**: `launcher/appimage/make_appimage.sh --kit KIT OUTPUT BUILD_DIR`
+**The importer's own programs** (`tools/linux/importer_tools.sh`, given to
+`make_appimage.sh` with `--importer-tools`): `usr/lib/ttt2/python` (`find_python`
+takes it before the system's) and `usr/lib/ttt2/tools/gamescope`, beside the
+kit. `importer_environment` names that gamescope to the importer, and keeps
+the player's `PYTHONPATH`, `PYTHONHOME` and own packages from that Python (no
+other). gamescope has everything but the C and C++ runtimes built in and
+shows none of it: it loads the system's Vulkan driver, which brings libraries
+of the same names (libwayland-client, libxcb, libdrm) and must get the
+system's. It finds nothing through the environment, so that what it starts,
+Proton and the game, inherits nothing of the AppImage's. `gamescope.patch`
+takes out what only its other backends use (libinput, libudev, libdecor),
+lets it build with GCC 12's libstdc++, and has it find `gamescopereaper`
+beside itself. Python's modules are compiled ahead (unchecked `.pyc` files:
+the AppImage is read-only, and compiling them at each start took 0.45 s).
+
+**The AppImage**: `launcher/appimage/make_appimage.sh --kit KIT --importer-tools TOOLS OUTPUT BUILD_DIR`
 configures BUILD_DIR afresh (a folder of its own: it refuses another build
 folder) for Release with Clang and Ninja, with
 `TTT2_LAUNCHER_BUILD_TREE_PATHS=OFF`, without `TTT2_GENERATED_DIR` and

@@ -60,6 +60,22 @@ licenses of their own:
 | mimalloc (Microsoft, Daan Leijen) | in that runtime | MIT | `licenses/appimage-runtime/mimalloc.txt` |
 | musl (Rich Felker and contributors) | in that runtime | MIT | `licenses/appimage-runtime/musl.txt` |
 
+What adding fighters runs (`tools/linux/importer_tools.sh`) is in `usr/lib/ttt2`, each part under its own license; the
+texts are in `licenses/importer-tools/` there:
+
+| Work | Where | License | Text |
+|---|---|---|---|
+| CPython 3.14.11 (Python Software Foundation), built by python-build-standalone 20261215 (Gregory Szorc, Astral) | `python` | PSF License 2 | `python/cpython.txt` |
+| OpenSSL 3; bzip2; expat; libffi; liblzma; mpdecimal; zlib, zlib-ng; zstd | in that Python | Apache-2.0; bzip2's; MIT; MIT; 0BSD; BSD 2-Clause; zlib; BSD 3-Clause (or GPL 2) | `python/` |
+| numpy 2.5.4 (NumPy Developers), its x86-64 and ARM64 wheels from PyPI | `python`'s packages | BSD 3-Clause; in it OpenBLAS (BSD 3-Clause), LAPACK (BSD 3-Clause) and, on x86-64, GCC's libgfortran (GPL 3 with the GCC Runtime Library Exception 3.1) and libquadmath (LGPL 2.1 or newer), as libraries of their own in `numpy.libs` | `numpy/` |
+| Pillow 13.0.0 (Jeffrey A. Clark and contributors), its wheels from PyPI | `python`'s packages | MIT-CMU; in it libjpeg-turbo, libtiff, OpenJPEG, libpng and others | `pillow/LICENSE` |
+| gamescope 3.17.4 (Valve), changed by `tools/linux/gamescope.patch` | `tools` | BSD 2-Clause | `gamescope/gamescope.txt` |
+| wlroots 0.20.2; Wayland 1.26.0 and its protocols 1.50; libdrm 2.4.134; pixman 0.46.4; libxkbcommon 1.13.3; libdisplay-info 0.4.0; LuaJIT; libffi; the X.Org client libraries (libX11, libxcb and others, Debian 12's) | in that gamescope | MIT, and the X.Org authors' notices of the same kind | `gamescope/` |
+| vkroots; Vulkan-Headers; SPIRV-Headers; GLM; stb; sol2; ReShade's compiler (Patrick Mours); AMD FidelityFX FSR 1; NVIDIA Image Scaling; Snapdragon GSR 1 | in that gamescope | Apache-2.0 or MIT; Apache-2.0 or MIT; MIT; MIT; public domain or MIT; MIT; BSD 3-Clause; MIT; MIT; BSD 3-Clause | `gamescope/` |
+
+The sources of the LGPL and GPL libraries in numpy's wheel are GCC's (https://gcc.gnu.org; the wheel's own text names
+them), and each is a file of its own there, which can be replaced.
+
 The runtime is used as its project publishes it. Its source, the libfuse patch and the scripts that build it with these
 libraries (zstd, zlib, mimalloc and musl are Alpine Linux 3.21's):
 https://github.com/AppImage/type2-runtime/tree/fedfad51acc2860b2916a1eef32ba4a500ff31ef, for the ARM64 one

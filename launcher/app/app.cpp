@@ -246,7 +246,8 @@ void App::make_model() {
     m::Facts facts = start_facts(places_, program_file().parent_path(), o_.game, &appimage_, &banner_);
     auto commands = std::make_unique<m::LinuxCommands>();
     commands->importer_env =
-        m::importer_environment(facts.kit, [](const fs::path& p) { std::error_code ec; return fs::exists(p, ec); });
+        m::importer_environment(facts.kit, facts.python,
+                                [](const fs::path& p) { std::error_code ec; return fs::exists(p, ec); });
     commands->game_log = places_.game_log();
     commands_ = std::move(commands);
     display_file_ = places_.display();
