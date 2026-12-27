@@ -19,6 +19,7 @@ import urllib.request
 import zipfile
 
 from texts import tr
+import vulkan_check
 
 
 def digest(path):
@@ -42,6 +43,17 @@ class Paced:
         if self.shown is None or done >= total or time.monotonic() - self.shown >= .25:
             self.progress(min(done, total), total)
             self.shown = time.monotonic()
+
+
+def put(part, target):
+    """`part`, just written, in the place of `target` (files or folders). A virus scanner can still have it or the old
+    one open for a moment, and Windows then refuses (access denied): tried again for two seconds."""
+    for _ in range(20):
+        try:
+            return part.replace(target)
+        except PermissionError:
+            time.sleep(.1)
+    return part.replace(target)
 
 
 def download(asset, cache, progress=say_progress):
@@ -69,7 +81,7 @@ def download(asset, cache, progress=say_progress):
     if digest(part) != asset['sha256']:
         raise ValueError(tr('setup.download_damaged', 'The download of {file} is damaged: its checksum is not the '
                                                       'expected one. Try again.', file=name))
-    part.replace(cache)
+    put(part, cache)
     return cache
 
 
@@ -335,10 +347,11 @@ def prepare_rpx(settings, run):
     else:
         workspace = settings.root / 'local/windows-setup'
         workspace.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='analysis-', dir=workspace) as temporary:
+        # (A file of it a virus scanner still reads as it is deleted stays: no reason to stop.)
+        with tempfile.TemporaryDirectory(prefix='analysis-', dir=workspace, ignore_cleanup_errors=True) as temporary:
             run([str(settings.build / 'wua_extract.exe'), 'extract-analysis', str(source), temporary], settings)
             selected = verified_rpx(Path(temporary), expected)
-            part = destination.with_suffix('.part'); shutil.copy2(selected, part); part.replace(destination)
+            part = destination.with_suffix('.part'); shutil.copy2(selected, part); put(part, destination)
     return destination
 
 
@@ -438,6 +451,7 @@ def upgrade(settings, run):
 def build_game(settings, run):
     """Everything up to the built game: the tools, the libraries, the code from the player's RPX."""
     validate_setup_paths(settings)
+    if os.name == 'nt': vulkan_check.check()
     print('@step tools ' + tr('setup.tools_ready', 'Getting the missing Windows tools ready'), flush=True)
     tools = ensure_tools(settings, run)
     ensure_fsr4(settings)

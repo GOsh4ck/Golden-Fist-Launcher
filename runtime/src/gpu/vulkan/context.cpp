@@ -8,7 +8,7 @@
 #include "gpu/vulkan/ray_needs.h"
 #include "gpu/vulkan/upscale_provider.h"
 #include "host/display_settings.h"
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(_WIN32)
 #include "gpu/vulkan/loader.h"
 #endif
 
@@ -211,7 +211,12 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
     ici.ppEnabledExtensionNames = extensions.data();
     ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
     ici.ppEnabledLayerNames = layers.data();
-    VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+    const VkResult created = vkCreateInstance(&ici, nullptr, &instance);
+#if defined(_WIN32)
+    // (No driver registered with the PC's Vulkan loader, or a loader of Vulkan 1.0.)
+    if (created == VK_ERROR_INCOMPATIBLE_DRIVER) fatal("%s", kNoVulkan);
+#endif
+    VK_CHECK(created);
     if (validation) {
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
             vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
@@ -238,6 +243,7 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
     };
     int best = -1, best_rank = -1;
     std::vector<uint32_t> usable;
+    VkPhysicalDeviceProperties old{}; // (the GPU left out for its driver's Vulkan, the one with the newest)
 #if defined(__ANDROID__)
     bool adreno = false; // (a GPU of Qualcomm's left out: Mesa's Turnip would run the game on it)
 #endif
@@ -283,6 +289,7 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
             std::fprintf(stderr, "ttt2: GPU: %s left out: Vulkan %u.%u%s%s\n", p.deviceName,
                          VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
                          missing.empty() ? "" : ", without", missing.c_str());
+            if (p.apiVersion < VK_API_VERSION_1_3 && p.apiVersion > old.apiVersion) old = p;
 #if defined(__ANDROID__)
             // (What of Vulkan 1.2 and 1.3 the renderer needs, by the extensions that bring it to older drivers.)
             struct Need {
@@ -330,6 +337,12 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
             fatal("Vulkan: the phone's own GPU driver cannot run the game (above: what it lacks). On this Adreno GPU "
                   "Mesa's Turnip driver can: the app loads it in place of the phone's (without the app: "
                   "TTT2_VULKAN_DRIVER=<path of Turnip's libvulkan_freedreno.so>)");
+        }
+#else
+        if (old.apiVersion != 0) {
+            fatal("The graphics driver of %s has Vulkan %u.%u, and the game needs Vulkan 1.3: install the newest driver for "
+                  "it. If that one has no Vulkan 1.3 either, the graphics card is too old for the game.", old.deviceName,
+                  VK_API_VERSION_MAJOR(old.apiVersion), VK_API_VERSION_MINOR(old.apiVersion));
         }
 #endif
         fatal("Vulkan: no GPU supports Vulkan 1.3 with%s a way for guest memory (external host memory, placed or "

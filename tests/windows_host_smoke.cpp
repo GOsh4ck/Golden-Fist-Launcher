@@ -27,6 +27,10 @@ int main() {
     const std::array<uint8_t,32> sha={0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
     require(digest<32>(abc)==sha,"SHA256 known vector");
     auto file = fs::current_path()/L"windows-io-\u6e2c\u8a66.tmp";
+    // (The clean-ups may fail where a virus scanner still has the file open: no failure of what is tested, and the next
+    // run's to put right.)
+    std::error_code ignored;
+    fs::remove(file,ignored);
     int fd = io::open(file,O_RDWR|O_CREAT|O_EXCL);
     require(fd>=0,"Unicode create");
     DWORD returned=0;
@@ -47,7 +51,7 @@ int main() {
     std::thread a(access,at+100,'a'),b(access,at+200,'b'); a.join();b.join();
     require(good,"concurrent positional I/O");
     require(io::flush(fd)==0 && io::close(fd)==0,"flush and close");
-    require(fs::remove(file),"test cleanup");
+    fs::remove(file,ignored);
     TIME_ZONE_INFORMATION utc_zone{};
     require(utc_offset_seconds(1705320000, &utc_zone)==0,"UTC offset");
     TIME_ZONE_INFORMATION eastern{};

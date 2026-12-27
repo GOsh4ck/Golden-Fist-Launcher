@@ -251,8 +251,8 @@ Fetched by `tools/setup_deps.py`, under their own licenses:
 library ([decaf-emu/addrlib](https://github.com/decaf-emu/addrlib), MIT,
 built into the `ttt2` program). The game's upscalers, AMD's FSR 3 (MIT) and
 Qualcomm's Snapdragon GSR 1 (BSD 3-Clause), are in `runtime/third_party`. The port also links SDL3 (zlib), shaderc
-(Apache-2.0), the Vulkan loader (Apache-2.0), OpenSSL (Apache-2.0), zstd
-(BSD) and zlib.
+(Apache-2.0), the Vulkan loader (Apache-2.0; on Windows and Android volk, MIT,
+in its place), OpenSSL (Apache-2.0), zstd (BSD) and zlib.
 
 The launcher's new interface is made with SDL 3 (zlib; fetched by
 `tools/setup_deps.py --launcher` and built into its release programs),

@@ -331,22 +331,31 @@ attachment formats and blend state.
   compared with each other, not with the native one, and "so-check"
   (`TTT2_SHADOWS=0`) compares compute's data with the vertex shaders',
   word by word.
-- Which Vulkan driver (Android only; PCs link the system's Vulkan loader
-  as before). Android's own loader opens only the phone's driver, and
-  Adreno phones' drivers (Qualcomm's) often have Vulkan 1.1 or 1.2, which
-  the renderer cannot use, where Mesa's Turnip driver has 1.3 (the test
-  phone's Adreno 618: Qualcomm's 1.1.128, Turnip 26.3.2 1.3.363 with BC
-  textures and push descriptors). So on Android the renderer calls
-  Vulkan through function pointers (volk, MIT, fetched pinned when
-  building) that `loader.cpp`
-  fills from the first Vulkan call on: from a driver library the app
-  opened (`use_vulkan_driver`, a `dlopen` handle such as
-  libadrenotools' or a `vkGetInstanceProcAddr`), else from the library
-  named by `TTT2_VULKAN_DRIVER` (a loader's `vkGetInstanceProcAddr`, a
-  desktop driver's `vk_icdGetInstanceProcAddr` or an Android driver's
-  `HMI` module, as Turnip built for Android has only that), else from
-  the system's `libvulkan.so`. Device functions come from the driver
-  itself (no loader in between). A driver library on its own has no
+- Where Vulkan comes from. Linux links the system's Vulkan loader. On
+  Windows and Android the renderer (and the built-in FSR 3) calls Vulkan
+  through function pointers (volk, MIT, fetched pinned when building)
+  that `loader.cpp` fills from the first Vulkan call on. On Windows they
+  come from the PC's `vulkan-1.dll`, which graphics drivers bring: one from
+  before Vulkan 1.3 has none of 1.3's functions among its exports (a
+  program linked with them does not start there), but hands out the
+  driver's by name. Without that DLL, without a driver, or with one that
+  has no Vulkan 1.3 the game stops with a line that says to install the
+  graphics card's newest driver; the launcher's setup says so before it
+  builds (`launcher/windows/vulkan_check.py`, which asks the drivers in a
+  process of its own and lets a PC through whose drivers do not answer).
+- Which Vulkan driver (Android only). Android's own loader opens only
+  the phone's driver, and Adreno phones' drivers (Qualcomm's) often have
+  Vulkan 1.1 or 1.2, which the renderer cannot use, where Mesa's Turnip
+  driver has 1.3 (the test phone's Adreno 618: Qualcomm's 1.1.128,
+  Turnip 26.3.2 1.3.363 with BC textures and push descriptors). So on
+  Android `loader.cpp` fills the pointers from a driver library the app
+  opened (`use_vulkan_driver`, a `dlopen` handle such as libadrenotools'
+  or a `vkGetInstanceProcAddr`), else from the library named by
+  `TTT2_VULKAN_DRIVER` (a loader's `vkGetInstanceProcAddr`, a desktop
+  driver's `vk_icdGetInstanceProcAddr` or an Android driver's `HMI`
+  module, as Turnip built for Android has only that), else from the
+  system's `libvulkan.so`. Device functions come from the driver itself
+  (no loader in between). A driver library on its own has no
   window surfaces (no loader): `adb shell` runs are offscreen.
   `tools/android/turnip.sh` builds Turnip from a pinned Mesa release
   (SHA-256 checked) with the NDK, without Mesa's android-strict filter

@@ -198,10 +198,79 @@ class Fsr4Files(unittest.TestCase):
             settings.values={'source':str(self.root),'title':'','install':str(self.root/'install')}
             settings.installer_command.return_value=['installer']
             with mock.patch('setup_game.validate_setup_paths'), mock.patch('setup_game.ensure_tools') as tools, \
-                 mock.patch('setup_game.ensure_fsr4') as fsr4, mock.patch('setup_game.prepare_rpx'), \
+                 mock.patch('setup_game.vulkan_check'), mock.patch('setup_game.ensure_fsr4') as fsr4, mock.patch('setup_game.prepare_rpx'), \
                  mock.patch('builtins.print'):
                 task(settings,mock.Mock())
             tools.assert_called_once();fsr4.assert_called_once_with(settings)
+
+class VulkanCheck(unittest.TestCase):
+    """Set Up Game says before its build that the PC has no Vulkan, or a driver without the 1.3 the game needs
+    (vulkan_check.py); a PC whose drivers do not answer is built for all the same."""
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.system=Path(temp.name)
+    def check(self,*devices):
+        import vulkan_check
+        (self.system/'vulkan-1.dll').touch()
+        with mock.patch('vulkan_check.devices',return_value=[list(d) for d in devices]):vulkan_check.check(self.system)
+    def test_without_vulkan_it_says_so(self):
+        import vulkan_check
+        with mock.patch('vulkan_check.devices') as devices, self.assertRaisesRegex(ValueError,'has no Vulkan'):
+            vulkan_check.check(self.system)
+        devices.assert_not_called()
+        # The loader alone, left from an earlier card: no driver on the PC has Vulkan.
+        (self.system/'vulkan-1.dll').touch()
+        with mock.patch('vulkan_check.devices',return_value=None), self.assertRaisesRegex(ValueError,'has no Vulkan'):
+            vulkan_check.check(self.system)
+    def test_an_old_driver_is_named(self):
+        with self.assertRaisesRegex(ValueError,'driver of Card B has Vulkan 1.2, and the game needs Vulkan 1.3'):
+            self.check(('Card A',1,1),('Card B',1,2))
+    def test_one_driver_with_it_or_no_answer_is_enough(self):
+        self.check(('Old card',1,2),('New card',1,3))
+        self.check(('New card',1,4))
+        self.check()
+    def test_drivers_are_asked_in_a_process_of_their_own(self):
+        import vulkan_check
+        answers=((mock.Mock(stdout=b'[["Card", 1, 2]]\n'),[['Card',1,2]]),(mock.Mock(stdout=b''),[]),(mock.Mock(stdout=b'null\n'),None),
+                 (subprocess.TimeoutExpired('python',60),[]),(OSError(),[]))
+        for answer,expected in answers:
+            with mock.patch('subprocess.run',side_effect=[answer]) as run:self.assertEqual(vulkan_check.devices(),expected)
+            self.assertEqual(run.call_args.args[0],[sys.executable,str(Path(vulkan_check.__file__).resolve())])
+    def test_the_versions_are_read_as_vulkan_gives_them(self):
+        import ctypes, vulkan_check
+        cards=((b'Card A',1<<22|2<<12|175),(b'Card B',1<<22|3<<12|280))
+        class Loader:
+            def vkCreateInstance(self,info,allocator,instance):instance._obj.value=1;return 0
+            def vkEnumeratePhysicalDevices(self,instance,count,handles):
+                count._obj.value=len(cards)
+                for i in range(len(cards)):handles[i]=i+1
+                return 0
+            def vkGetPhysicalDeviceProperties(self,device,data):
+                name,version=cards[device.value-1]
+                ctypes.memmove(data,version.to_bytes(4,'little')+bytes(16)+name+b'\0',21+len(name))
+            def vkDestroyInstance(self,instance,allocator):pass
+        self.assertEqual(vulkan_check.ask(Loader()),[['Card A',1,2],['Card B',1,3]])
+        with mock.patch.object(Loader,'vkCreateInstance',return_value=-9):self.assertIsNone(vulkan_check.ask(Loader()))
+        with mock.patch.object(Loader,'vkCreateInstance',return_value=-3):self.assertEqual(vulkan_check.ask(Loader()),[])
+    def test_set_up_game_asks_before_it_downloads(self):
+        import setup_game
+        with mock.patch.object(setup_game,'os',mock.Mock(wraps=os)) as system, \
+             mock.patch.object(setup_game,'validate_setup_paths'), mock.patch.object(setup_game,'ensure_tools') as tools, \
+             mock.patch.object(setup_game,'validate_processor',create=True), \
+             mock.patch('vulkan_check.check',side_effect=ValueError('no Vulkan')):
+            system.name='nt'
+            with self.assertRaisesRegex(ValueError,'no Vulkan'):setup_game.build_game(mock.Mock(),mock.Mock())
+        tools.assert_not_called()
+
+class Put(unittest.TestCase):
+    """A file or folder just written goes to its place although a virus scanner keeps it open for a moment."""
+    def test_a_refusal_is_tried_again(self):
+        import setup_game
+        part=mock.Mock();part.replace.side_effect=[PermissionError(),PermissionError(),'there']
+        with mock.patch('time.sleep') as sleep:self.assertEqual(setup_game.put(part,'x'),'there')
+        self.assertEqual(sleep.call_count,2)
+        part=mock.Mock();part.replace.side_effect=PermissionError()
+        with mock.patch('time.sleep'), self.assertRaises(PermissionError):setup_game.put(part,'x')
 
 class Dlss5(unittest.TestCase):
     """Settings > Display's Get Neural Rendering: the tools and libraries Set Up Game prepared, or that they are missing; the

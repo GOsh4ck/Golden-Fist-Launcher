@@ -171,21 +171,30 @@ elseif(ANDROID)
     find_path(SHADERC_INCLUDE_DIR shaderc/shaderc.h REQUIRED)
     target_include_directories(cafe_runtime PRIVATE ${SHADERC_INCLUDE_DIR})
     target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
-    # Vulkan by function pointers, from the system's loader or a driver of its own (gpu/vulkan/loader.h): volk (MIT,
-    # pinned), its header only (compiled in loader.cpp; not its CMake project); not linked to libvulkan.so.
+    target_compile_definitions(cafe_runtime PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+else()
+    find_library(SHADERC_LIBRARY NAMES shaderc_shared REQUIRED)
+    target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
+endif()
+if(WIN32 OR ANDROID)
+    # Vulkan by function pointers (gpu/vulkan/loader.h), not linked to the system's loader: on Android it may come from
+    # a driver of the game's own; a Windows PC's vulkan-1.dll may be older than its driver, without Vulkan 1.3's
+    # functions. volk (MIT, pinned), its header only (compiled in loader.cpp; not its CMake project).
     include(FetchContent)
     FetchContent_Declare(volk URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.335.0.tar.gz
         URL_HASH SHA256=ca2beb1ab9bf272895bc0152ef29b437d178d837bae4a76d0022b7bbafb3c483
         SOURCE_SUBDIR sources-only)
     FetchContent_MakeAvailable(volk)
+    # Every target that calls Vulkan is compiled so: a call by name in one that is not would be a call of the pointer
+    # itself, which has the function's name.
+    function(ttt2_vulkan_by_pointers target)
+        target_include_directories(${target} PRIVATE ${volk_SOURCE_DIR})
+        target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES)
+        target_compile_options(${target} PRIVATE "SHELL:-include volk.h")
+    endfunction()
     target_sources(cafe_runtime PRIVATE src/gpu/vulkan/loader.cpp)
-    target_include_directories(cafe_runtime PRIVATE ${volk_SOURCE_DIR})
-    target_compile_definitions(cafe_runtime PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
-    target_compile_options(cafe_runtime PRIVATE "SHELL:-include volk.h")
+    ttt2_vulkan_by_pointers(cafe_runtime)
     set(TTT2_VULKAN Vulkan::Headers)
-else()
-    find_library(SHADERC_LIBRARY NAMES shaderc_shared REQUIRED)
-    target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
 endif()
 if(WIN32)
     set(TTT2_SHADERC_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/shaderc/libshaderc/include)
@@ -194,6 +203,9 @@ elseif(ANDROID)
 endif()
 # Upscaling (FSR) through AMD's FFX API: ttt2_upscale, with the built-in FSR 3.1 off Android.
 include(fsr3.cmake)
+if(WIN32)
+    ttt2_vulkan_by_pointers(ttt2_fsr3)
+endif()
 # And with Snapdragon GSR 1: ttt2_gsr1, everywhere.
 include(gsr.cmake)
 target_link_libraries(cafe_runtime PUBLIC cafe_rpx cafe_title ZArchive::zarchive amd_addrlib cafe_latte

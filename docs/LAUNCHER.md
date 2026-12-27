@@ -344,8 +344,10 @@ For Windows 10/11, x64, without the release `.exe`:
 
 ### The first setup
 
-The first setup needs internet, a Vulkan-capable graphics driver, an x86-64-v3
-CPU and substantial free disk space for the tools, generated build and game.
+The first setup needs internet, a graphics driver with Vulkan 1.3 (it says so
+before building when this PC's has none: the newest one from the graphics
+card's maker brings it, except for cards too old for the game), an x86-64-v3 CPU and
+substantial free disk space for the tools, generated build and game.
 It can take a while; keep the extracted project folder for future updates.
 Downloads are private to ignored `local/` folders. Python, LLVM-MinGW and MinGit
 archives are SHA-256 pinned; Python packages are version pinned. Existing
