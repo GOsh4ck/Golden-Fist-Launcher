@@ -78,6 +78,9 @@ its graphics on Vulkan, at up to 240 frames per second and 5K ([how it works](do
 - **Higher resolutions**: up to 4x the original 720p (5120x2880), chosen for your display by default.
 - **No black bars** on ultrawide, 16:10 and phone screens: the fights fill the screen, the HUD stays 16:9 in the
   middle.
+- **Upscaling**, an option, off by default: the fight is drawn at a lower resolution and the picture made at your
+  screen's size, with AMD's FSR 3 (any graphics card) or FSR 4 (Radeon RX 6000 to 9000) on computers and with Snapdragon
+  GSR 1 on phones and ARM64 handhelds ([more](docs/LAUNCHER.md#settings)).
 - **Ray tracing** for graphics cards that have it, an option, off by default: rays from each stage's own lamps, fires and
   sky light the fights. Made and tested on a Radeon RX 9060 XT on Linux, experimental on Windows
   ([more](docs/LAUNCHER.md#ray-tracing)). Fast phones whose driver offers ray queries (for example Adreno 740, 750 and the
@@ -116,6 +119,7 @@ its graphics on Vulkan, at up to 240 frames per second and 5K ([how it works](do
 
 ### More to play
 
+- **Deep snow in Arctic Dream** that the fighters' steps and falls push through, which the Wii U game never shows.
 - **Solo Ghost Battle**: a new Offline mode, Ghost Battle fought one on one.
 - **Jin, Devil Jin and Angel Jin transform** instead of tagging, as quickly as a tag, when two of them are a team
   (an option, off by default).

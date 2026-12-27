@@ -27,7 +27,7 @@
 # the player's PC needs neither a compiler nor those libraries. The launcher's
 # own build then takes that kit as it is: TTT2_READY_KIT.
 
-set(TTT2_LAUNCHER_VERSION 0.10.2)
+set(TTT2_LAUNCHER_VERSION 0.11.0)
 set(TTT2_LAUNCHER_VERSION ${TTT2_LAUNCHER_VERSION} PARENT_SCOPE)
 set(TTT2_KIT_DIR ${CMAKE_BINARY_DIR}/launcher/kit)
 set(TTT2_KIT_DIR ${TTT2_KIT_DIR} PARENT_SCOPE)
