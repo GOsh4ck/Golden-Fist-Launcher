@@ -105,7 +105,7 @@ importer; nothing of the game):
 
 ```bash
 python3 tools/setup_deps.py --launcher --windows  # SDL 3's and shaderc's sources
-tools/linux/toolchain.sh "$(uname -m)" kit-work/deps kit-work/toolchain   # its compiler (the first time an hour, 6 GB)
+tools/linux/toolchain.sh "$(uname -m)" kit-work/deps kit-work/toolchain   # its compiler (the first time half an hour on 12 threads, 6 GB)
 tools/linux/kit.sh kit-work/deps kit-work/toolchain build-kit      # the kit, with that compiler and the libraries
 launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit "Golden_Fist_Launcher-$(uname -m).AppImage" build-appimage
 ```
@@ -114,7 +114,10 @@ launcher/appimage/make_appimage.sh --kit build-kit/launcher/kit "Golden_Fist_Lau
 source against Debian 12's glibc 2.36 (`tools/linux/debian.py` fetches its
 packages, pinned), and `kit.sh` SDL 3, shaderc, OpenSSL, zstd, zlib and the
 runtime with them, so what comes out does not depend on the system it was made
-on; both also need Perl, `pkg-config` and `wayland-scanner`. Without `--kit`
+on; both also need Perl, `pkg-config` and `wayland-scanner`. Clang is built
+twice: with counters first, which watch it compile made-up code of the game
+program's kind (`tools/linux/training.py`), then optimised for what it was seen
+doing. Without `--kit`
 the AppImage holds a kit for the player's own compiler and libraries instead,
 which is quicker to try something with.
 

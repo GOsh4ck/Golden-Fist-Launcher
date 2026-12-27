@@ -18,14 +18,18 @@
 #   DEPS   folder for the downloads and the builds (about 6 GB for each processor). What takes hours is kept in
 #          DEPS/llvm-made-ARCH and built again only when --key changes; that folder alone is enough for the rest.
 #   OUT    the compiler's folder (made anew)
-# Needs CMake, Ninja, Python 3, Clang and LLD 19 or newer (for another processor than this PC's too), curl.
-# Environment: JOBS (default: all processors), LINK_JOBS (default 2: linking Clang takes gigabytes).
+# Clang is built twice: first with counters in it, which watch it compile code like the game program's (training.py), then
+# for good, optimised for what it was seen doing (PGO) and as one whole (ThinLTO). It compiles the game in about two thirds
+# of the time for it, and makes the same programs. (For another processor than this PC's it is built once, without PGO.)
+# Needs CMake, Ninja, Python 3, Clang and LLD 19 or newer with compiler-rt (for another processor than this PC's too), curl.
+# Environment: JOBS (default: all processors), LINK_JOBS (default 1: linking Clang takes gigabytes).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-# (this script from the line "built here" to "put together here", LLVM's pin and glibc's)
+# (this script from the line "built here" to "put together here", what its Clang is trained with, LLVM's pin and glibc's)
 key=$({
     sed -n '/^# == built here/,/^# == put together here/p' "$here/toolchain.sh"
+    cat "$here/training.py"
     grep -E '^llvm_(version|sha)=' "$here/../android/toolchain.sh"
     grep -E -A5 '"(libc6|libc6-dev|linux-libc-dev)": ' "$here/debian.lock.json"
 } | sha256sum | cut -c1-16)
@@ -48,7 +52,7 @@ esac
 triple=$arch-unknown-linux-gnu
 debian=$arch-linux-gnu # (Debian's folders)
 jobs=${JOBS:-$(nproc)}
-link_jobs=${LINK_JOBS:-2}
+link_jobs=${LINK_JOBS:-1}
 
 # The phone's LLVM, its version and archive pinned there.
 android=$here/../android/toolchain.sh
@@ -63,7 +67,7 @@ python3 "$here/debian.py" fetch "$arch" "$deps/download/debian" "$sysroot" c >&2
 
 if [ "$(cat "$made/.key" 2>/dev/null)" != "$key" ]; then
 # == built here
-for tool in cmake ninja clang clang++ ld.lld llvm-ar llvm-ranlib llvm-strip curl; do
+for tool in cmake ninja clang clang++ ld.lld llvm-ar llvm-ranlib llvm-strip llvm-profdata curl; do
     command -v "$tool" >/dev/null || { echo "error: $tool is not installed" >&2; exit 1; }
 done
 if [ ! -f "$source/.unpacked" ]; then
@@ -145,27 +149,59 @@ if [ "$arch" != "$(uname -m)" ]; then
     fi
     native=(-DLLVM_NATIVE_TOOL_DIR="$host/bin")
 fi
-echo "== Clang and LLD for $arch" >&2
 cxx="-nostdinc++ -isystem $prefix/include/$triple/c++/v1 -isystem $prefix/include/c++/v1"
 link="-fuse-ld=lld -rtlib=compiler-rt -unwindlib=none -nostdlib++ -L$prefix/lib/$triple -Wl,--exclude-libs,ALL"
-cmake -S "$source/llvm" -B "$build/clang" "${common[@]}" "${native[@]}" \
-    -DCMAKE_C_FLAGS="$base $maps" -DCMAKE_CXX_FLAGS="$base $maps $cxx" -DCMAKE_ASM_FLAGS="$base" \
-    -DCMAKE_EXE_LINKER_FLAGS="$link" -DCMAKE_SHARED_LINKER_FLAGS="$link" -DCMAKE_MODULE_LINKER_FLAGS="$link" \
-    -DCMAKE_CXX_STANDARD_LIBRARIES="-l:libc++.a -l:libunwind.a -lpthread -ldl -lm" \
-    -DLLVM_HOST_TRIPLE=$triple -DLLVM_DEFAULT_TARGET_TRIPLE=$triple \
-    -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=$target \
-    -DLLVM_TOOL_LLVM_DRIVER_BUILD=ON -DLLVM_DISTRIBUTION_COMPONENTS="clang;lld;llvm-driver" \
-    -DLLVM_PARALLEL_LINK_JOBS="$link_jobs" \
-    -DCLANG_DEFAULT_CXX_STDLIB=libc++ -DCLANG_DEFAULT_RTLIB=compiler-rt -DCLANG_DEFAULT_UNWINDLIB=libunwind \
-    -DCLANG_DEFAULT_LINKER=lld -DDEFAULT_SYSROOT=../sysroot -DCLANG_DEFAULT_PIE_ON_LINUX=ON \
-    -DCLANG_CONFIG_FILE_SYSTEM_DIR= -DCLANG_CONFIG_FILE_USER_DIR= \
-    -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
-    -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_CURL=OFF -DLLVM_ENABLE_HTTPLIB=OFF -DLLVM_ENABLE_PLUGINS=OFF \
-    -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_TERMINFO=OFF \
-    -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
-    -DLLVM_BUILD_UTILS=OFF -DCLANG_PLUGIN_SUPPORT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
-    -DCLANG_ENABLE_OBJC_REWRITER=OFF -DCLANG_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_DOCS=OFF >/dev/null
-cmake --build "$build/clang" -j "$jobs" --target llvm-driver clang-resource-headers
+build_clang() { # FOLDER, and more settings for CMake
+    local folder=$1
+    shift
+    cmake -S "$source/llvm" -B "$folder" "${common[@]}" "${native[@]}" \
+        -DCMAKE_C_FLAGS="$base $maps" -DCMAKE_CXX_FLAGS="$base $maps $cxx" -DCMAKE_ASM_FLAGS="$base" \
+        -DCMAKE_EXE_LINKER_FLAGS="$link" -DCMAKE_SHARED_LINKER_FLAGS="$link" -DCMAKE_MODULE_LINKER_FLAGS="$link" \
+        -DCMAKE_CXX_STANDARD_LIBRARIES="-l:libc++.a -l:libunwind.a -lpthread -ldl -lm" \
+        -DLLVM_HOST_TRIPLE=$triple -DLLVM_DEFAULT_TARGET_TRIPLE=$triple \
+        -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=$target \
+        -DLLVM_TOOL_LLVM_DRIVER_BUILD=ON -DLLVM_DISTRIBUTION_COMPONENTS="clang;lld;llvm-driver" \
+        -DLLVM_PARALLEL_LINK_JOBS="$link_jobs" \
+        -DCLANG_DEFAULT_CXX_STDLIB=libc++ -DCLANG_DEFAULT_RTLIB=compiler-rt -DCLANG_DEFAULT_UNWINDLIB=libunwind \
+        -DCLANG_DEFAULT_LINKER=lld -DDEFAULT_SYSROOT=../sysroot -DCLANG_DEFAULT_PIE_ON_LINUX=ON \
+        -DCLANG_CONFIG_FILE_SYSTEM_DIR= -DCLANG_CONFIG_FILE_USER_DIR= \
+        -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
+        -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_CURL=OFF -DLLVM_ENABLE_HTTPLIB=OFF -DLLVM_ENABLE_PLUGINS=OFF \
+        -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+        -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+        -DLLVM_BUILD_UTILS=OFF -DCLANG_PLUGIN_SUPPORT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+        -DCLANG_ENABLE_OBJC_REWRITER=OFF -DCLANG_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_DOCS=OFF "$@" >/dev/null
+    cmake --build "$folder" -j "$jobs" --target llvm-driver clang-resource-headers
+}
+profile=()
+if [ "$arch" = "$(uname -m)" ]; then
+    counts=$build/clang-$key.profdata
+    if [ ! -f "$counts" ]; then
+        echo "== Clang for $arch with counters" >&2
+        counters=$(find "$(clang -print-resource-dir)/lib" \( -path "*$arch*/libclang_rt.profile.a" -o \
+            -name "libclang_rt.profile-$arch.a" \) -print -quit)
+        [ -n "$counters" ] || { echo "error: this PC's Clang has no libclang_rt.profile (compiler-rt)" >&2; exit 1; }
+        cp -L "$counters" "$resource/lib/$triple/libclang_rt.profile.a"
+        build_clang "$build/watched" -DLLVM_BUILD_INSTRUMENTED=IR -DLLVM_PROFILE_DATA_DIR="$build/counts"
+        echo "== what it does with code like the game program's" >&2
+        rm -rf "$build/training" "$build/counts"
+        python3 "$here/training.py" "$build/training"
+        case $arch in # (the game program's: TTT2_GENERATED_OPTIONS in CMakeLists.txt)
+            x86_64) processor=-march=x86-64-v3 ;;
+            aarch64) processor="-fsigned-char -ffp-contract=off" ;;
+        esac
+        # shellcheck disable=SC2086
+        (cd "$build/training" && printf '%s\0' *.cpp | xargs -0 -P "$jobs" -I{} "$build/watched/bin/llvm" clang++ --sysroot="$sysroot" \
+            $cxx -std=gnu++20 -O2 $processor -fno-exceptions -Wno-unused-label -fPIE -I"$here/../../runtime/include" -c {} -o {}.o)
+        "$build/watched/bin/llvm" ld.lld -shared -o "$build/training/all.so" "$build/training/"*.o
+        llvm-profdata merge -o "$counts.part" "$build/counts/"*.profraw
+        mv "$counts.part" "$counts"
+        rm -rf "$build/watched" "$build/training" "$build/counts"
+    fi
+    profile=(-DLLVM_PROFDATA_FILE="$counts")
+fi
+echo "== Clang and LLD for $arch" >&2
+build_clang "$build/clang" -DLLVM_ENABLE_LTO=Thin "${profile[@]}"
 
 rm -rf "$made"
 mkdir -p "$made/bin" "$made/lib/clang/$major" "$made/lib/$triple"
