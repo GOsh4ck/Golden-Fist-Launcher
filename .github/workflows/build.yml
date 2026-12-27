@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read # (what earlier builds kept: .github/actions/take)
 jobs:
   linux:
     name: Linux (${{ matrix.compiler }})
@@ -52,9 +53,9 @@ jobs:
           cmake --build build-launcher --parallel 4
           ctest --test-dir build-launcher -L launcher --output-on-failure --timeout 180 --parallel 4
   linux-compiler:
-    # The compiler the AppImage carries (tools/linux/toolchain.sh), for both processors: kept in the cache under what
-    # it is built from (--key), where the two jobs that make AppImages take it. Building takes an hour or more, when
-    # that changes and once on each new branch until main has it (GitHub shows a branch only its own cache and main's).
+    # The compiler the AppImage carries (tools/linux/toolchain.sh), for both processors: kept under what it is built
+    # from (--key), where the two jobs that make AppImages take it. Building takes an hour or more, and happens only
+    # when that changes or GitHub has thrown the kept one away (after 90 days).
     name: The AppImage's compiler (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
@@ -71,26 +72,23 @@ jobs:
         id: key
         run: echo "key=$(tools/linux/toolchain.sh --key)" >> "$GITHUB_OUTPUT"
       - name: Is it kept?
-        id: toolchain
-        uses: actions/cache/restore@v6
+        id: kept
+        uses: ./.github/actions/take
         with:
-          path: kit-work/deps/llvm-made-${{ matrix.arch }}
-          key: linux-toolchain-${{ matrix.arch }}-${{ steps.key.outputs.key }}
-          lookup-only: true
+          name: kept-compiler-${{ matrix.arch }}-${{ steps.key.outputs.key }}
       - name: Install build dependencies
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.kept.outputs.found != 'true'
         run: |
           if command -v pacman; then pacman -Syu --noconfirm --needed git cmake ninja clang lld llvm python curl
           else dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang lld llvm python3 curl xz tar; fi
       - name: Clang and LLD (tools/linux/toolchain.sh)
-        if: steps.toolchain.outputs.cache-hit != 'true'
-        run: |
-          tools/linux/toolchain.sh ${{ matrix.arch }} kit-work/deps kit-work/toolchain
-      - if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        if: steps.kept.outputs.found != 'true'
+        run: tools/linux/toolchain.sh ${{ matrix.arch }} kit-work/deps kit-work/toolchain
+      - if: steps.kept.outputs.found != 'true'
+        uses: ./.github/actions/keep
         with:
+          name: kept-compiler-${{ matrix.arch }}-${{ steps.key.outputs.key }}
           path: kit-work/deps/llvm-made-${{ matrix.arch }}
-          key: ${{ steps.toolchain.outputs.cache-primary-key }}
   launcher:
     # The launcher's release programs as they are released: the AppImage with SDL built in and its
     # checks, the Windows .exe cross-built with MinGW-w64 and tested under Wine (no display) as old launchers check it
@@ -117,52 +115,43 @@ jobs:
       - run: python tools/setup_deps.py --launcher --windows
       - name: Kept programs of the importer (Python with numpy and Pillow, gamescope)
         id: importer-tools
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: build-importer-tools/importer-tools-x86_64
-          key: importer-tools-x86_64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
+          name: kept-importer-tools-x86_64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
       - name: The importer's programs (tools/linux/importer_tools.sh)
-        # (about 3 minutes; kept in the cache under the hash of what they are made from)
-        if: steps.importer-tools.outputs.cache-hit != 'true'
+        # (about 3 minutes; kept for later builds under the hash of what they are made from)
+        if: steps.importer-tools.outputs.found != 'true'
         shell: bash
         run: tools/linux/importer_tools.sh build-importer-tools
-      - if: steps.importer-tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+      - if: steps.importer-tools.outputs.found != 'true'
+        uses: ./.github/actions/keep
         with:
+          name: kept-importer-tools-x86_64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
           path: build-importer-tools/importer-tools-x86_64
-          key: ${{ steps.importer-tools.outputs.cache-primary-key }}
       - name: Which compiler
         id: key
         run: echo "key=$(tools/linux/toolchain.sh --key)" >> "$GITHUB_OUTPUT"
       - name: The AppImage's compiler (the job above keeps it)
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: kit-work/deps/llvm-made-x86_64
-          key: linux-toolchain-x86_64-${{ steps.key.outputs.key }}
-          fail-on-cache-miss: true
+          name: kept-compiler-x86_64-${{ steps.key.outputs.key }}
+          required: true
       - name: Kept libraries of the kit (SDL, shaderc, OpenSSL, zstd, zlib)
         id: kit-libraries
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: |
-            kit-work/deps/libraries-x86_64-*
-            kit-work/deps/source
-            kit-work/deps/download
-          key: linux-kit-libraries-x86_64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
+          name: kept-kit-libraries-x86_64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
       - name: The kit with its compiler and libraries (tools/linux/kit.sh)
         # (Git refuses a repository another user owns: the checkout's, here in a container run as root.)
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           tools/linux/toolchain.sh x86_64 kit-work/deps kit-work/toolchain
           tools/linux/kit.sh kit-work/deps kit-work/toolchain build-kit
-      - if: steps.kit-libraries.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+      - if: steps.kit-libraries.outputs.found != 'true'
+        uses: ./.github/actions/keep
         with:
-          path: |
-            kit-work/deps/libraries-x86_64-*
-            kit-work/deps/source
-            kit-work/deps/download
-          key: ${{ steps.kit-libraries.outputs.cache-primary-key }}
+          name: kept-kit-libraries-x86_64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
+          path: kit-work/deps/libraries-x86_64-*
       - name: AppImage of the new launcher
         shell: bash
         run: |
@@ -256,52 +245,43 @@ jobs:
       - run: ctest --test-dir build-linux --output-on-failure --timeout 180 --parallel 4
       - name: Kept programs of the importer (Python with numpy and Pillow, gamescope)
         id: importer-tools
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: build-importer-tools/importer-tools-aarch64
-          key: importer-tools-aarch64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
+          name: kept-importer-tools-aarch64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
       - name: The importer's programs (tools/linux/importer_tools.sh)
-        # (about 3 minutes; kept in the cache under the hash of what they are made from)
-        if: steps.importer-tools.outputs.cache-hit != 'true'
+        # (about 3 minutes; kept for later builds under the hash of what they are made from)
+        if: steps.importer-tools.outputs.found != 'true'
         shell: bash
         run: tools/linux/importer_tools.sh build-importer-tools
-      - if: steps.importer-tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+      - if: steps.importer-tools.outputs.found != 'true'
+        uses: ./.github/actions/keep
         with:
+          name: kept-importer-tools-aarch64-${{ hashFiles('tools/linux/importer_tools.sh', 'tools/linux/importer_python.py', 'tools/linux/gamescope.patch', 'tools/linux/debian.py', 'tools/linux/debian.lock.json', 'tools/characters/ttt2char/python_packages.lock.json') }}
           path: build-importer-tools/importer-tools-aarch64
-          key: ${{ steps.importer-tools.outputs.cache-primary-key }}
       - name: Which compiler
         id: key
         run: echo "key=$(tools/linux/toolchain.sh --key)" >> "$GITHUB_OUTPUT"
       - name: The AppImage's compiler (the job above keeps it)
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: kit-work/deps/llvm-made-aarch64
-          key: linux-toolchain-aarch64-${{ steps.key.outputs.key }}
-          fail-on-cache-miss: true
+          name: kept-compiler-aarch64-${{ steps.key.outputs.key }}
+          required: true
       - name: Kept libraries of the kit (SDL, shaderc, OpenSSL, zstd, zlib)
         id: kit-libraries
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/take
         with:
-          path: |
-            kit-work/deps/libraries-aarch64-*
-            kit-work/deps/source
-            kit-work/deps/download
-          key: linux-kit-libraries-aarch64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
+          name: kept-kit-libraries-aarch64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
       - name: The kit with its compiler and libraries (tools/linux/kit.sh)
         # (Git refuses a repository another user owns: the checkout's, here in a container run as root.)
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           tools/linux/toolchain.sh aarch64 kit-work/deps kit-work/toolchain
           tools/linux/kit.sh kit-work/deps kit-work/toolchain build-kit
-      - if: steps.kit-libraries.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+      - if: steps.kit-libraries.outputs.found != 'true'
+        uses: ./.github/actions/keep
         with:
-          path: |
-            kit-work/deps/libraries-aarch64-*
-            kit-work/deps/source
-            kit-work/deps/download
-          key: ${{ steps.kit-libraries.outputs.cache-primary-key }}
+          name: kept-kit-libraries-aarch64-${{ hashFiles('tools/linux/kit.sh', 'tools/linux/toolchain.sh', 'tools/linux/debian.lock.json', 'tools/android/toolchain.sh', 'cmake/toolchain-linux-kit.cmake', 'dependencies.*.json') }}
+          path: kit-work/deps/libraries-aarch64-*
       - name: AppImage of the launcher
         shell: bash
         run: |

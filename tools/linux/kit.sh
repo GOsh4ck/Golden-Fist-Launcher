@@ -51,7 +51,7 @@ key=$({ sed '/^echo "== the kit"/q' "$0"; cat "$repo/tools/linux/debian.lock.jso
     "$repo/dependencies.windows.lock.json" "$repo/tools/linux/toolchain.sh" "$toolchain/VERSION"; } | sha256sum | cut -c1-12)
 prefix=$deps/libraries-$arch-$key
 work=$deps/libraries-build-$arch
-mkdir -p "$prefix" "$work"
+mkdir -p "$prefix/licenses" "$work"
 maps="-ffile-prefix-map=$repo/= -ffile-prefix-map=$deps/= -ffile-prefix-map=$build/="
 cmake_kit=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$repo/cmake/toolchain-linux-kit.cmake"
     -DTTT2_KIT_TOOLCHAIN="$toolchain" -DTTT2_KIT_SYSROOT="$sysroot" -DTTT2_KIT_PREFIX="$prefix"
@@ -67,6 +67,7 @@ sources=(
     "zstd 1.5.7 https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz 37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3"
     "openssl 3.5.10 https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 )
+license() { cp "$1" "$prefix/licenses/$2.txt"; } # FILE NAME: for the NOTICE, which is made without the sources too
 fetch() { # NAME: its source folder, downloaded and unpacked once, into $fetched
     local entry name version url sha archive
     for entry in "${sources[@]}"; do
@@ -104,17 +105,20 @@ build_library() { # NAME SOURCE OPTION...
 
 if [ ! -f "$prefix/lib/libz.a" ]; then
     fetch zlib
+    license "$fetched/LICENSE" zlib
     build_library zlib "$fetched" -DZLIB_BUILD_EXAMPLES=OFF
     rm -f "$prefix"/lib/libz.so* # (zlib builds both)
 fi
 if [ ! -f "$prefix/lib/libzstd.a" ]; then
     fetch zstd
+    license "$fetched/LICENSE" zstd
     build_library zstd "$fetched/build/cmake" -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF \
         -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON
 fi
 if [ ! -f "$prefix/lib/libcrypto.a" ]; then
     echo "== openssl" >&2
     fetch openssl
+    license "$fetched/LICENSE.txt" openssl
     rm -rf "$work/openssl" && mkdir -p "$work/openssl"
     (
         cd "$work/openssl"
@@ -154,7 +158,8 @@ if [ ! -f "$prefix/lib/libshaderc_combined.a" ]; then
 fi
 
 echo "== the kit" >&2
-cmake -S "$repo" -B "$build" "${cmake_kit[@]}" -DTTT2_LINUX_KIT=ON -DTTT2_GENERATED_DIR= \
+# (--fresh: CMake would keep where it found the libraries before)
+cmake --fresh -S "$repo" -B "$build" "${cmake_kit[@]}" -DTTT2_LINUX_KIT=ON -DTTT2_GENERATED_DIR= \
     -DOPENSSL_ROOT_DIR="$prefix" -DOPENSSL_USE_STATIC_LIBS=ON -DSDL3_DIR="$prefix/lib/cmake/SDL3" \
     -DZLIB_INCLUDE_DIR="$prefix/include" -DZLIB_LIBRARY="$prefix/lib/libz.a" \
     -DVulkan_INCLUDE_DIR="$repo/third_party/Vulkan-Headers/include" \
@@ -250,9 +255,9 @@ EOF
     for part in imKStoUCS edid xsettings-client xdg-user-dirs wayland-protocols; do
         section "SDL's $part" "$repo/licenses/SDL/$part.txt"
     done
-    section "OpenSSL" "$deps/source/openssl-$(sed -n 's/^ *"openssl \([0-9.]*\) .*/\1/p' "$0")/LICENSE.txt"
-    section "zstd" "$deps/source/zstd-$(sed -n 's/^ *"zstd \([0-9.]*\) .*/\1/p' "$0")/LICENSE"
-    section "zlib" "$deps/source/zlib-$(sed -n 's/^ *"zlib \([0-9.]*\) .*/\1/p' "$0")/LICENSE"
+    section "OpenSSL" "$prefix/licenses/openssl.txt"
+    section "zstd" "$prefix/licenses/zstd.txt"
+    section "zlib" "$prefix/licenses/zlib.txt"
     section "ZArchive" "$repo/licenses/ZArchive.txt"
     section "AMD's address library" "$repo/licenses/addrlib.txt"
     section "shaderc" "$repo/third_party/shaderc/LICENSE"

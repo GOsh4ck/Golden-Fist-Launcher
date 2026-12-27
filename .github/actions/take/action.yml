@@ -1,0 +1,46 @@
+name: Take what an earlier build kept
+description: >-
+  Puts the folders that the keep action stored under this name back in their place, whichever branch's build stored them
+  (GitHub shows a branch only its own cache and main's, so each new branch would build them anew).
+inputs:
+  name:
+    description: Its name, with the hash of what the folders are made from
+    required: true
+  required:
+    description: Whether the job fails without it
+    default: 'false'
+outputs:
+  found:
+    description: "'true' when the folders are there"
+    value: ${{ steps.find.outputs.found }}
+runs:
+  using: composite
+  steps:
+    # (Only from builds of this repository's own branches: a pull request from a fork can store files under any name.)
+    - id: find
+      uses: actions/github-script@v9
+      env:
+        NAME: ${{ inputs.name }}
+        REQUIRED: ${{ inputs.required }}
+      with:
+        script: |
+          const name = process.env.NAME;
+          const {data} = await github.rest.actions.listArtifactsForRepo({...context.repo, name, per_page: 100});
+          const kept = data.artifacts.find(a => !a.expired && a.workflow_run &&
+            a.workflow_run.head_repository_id === a.workflow_run.repository_id);
+          core.info(kept ? `${name}: run ${kept.workflow_run.id} of ${kept.workflow_run.head_branch}` : `${name}: not kept`);
+          core.setOutput('found', String(Boolean(kept)));
+          core.setOutput('run', kept ? kept.workflow_run.id : '');
+          if (!kept && process.env.REQUIRED === 'true') core.setFailed(`${name} is not there`);
+    - if: steps.find.outputs.found == 'true'
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.name }}
+        path: .kept
+        run-id: ${{ steps.find.outputs.run }}
+        github-token: ${{ github.token }}
+    - if: steps.find.outputs.found == 'true'
+      shell: bash
+      run: |
+        tar -xf .kept/kept.tar
+        rm -rf .kept
