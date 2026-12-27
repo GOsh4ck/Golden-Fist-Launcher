@@ -33,17 +33,35 @@
 // Lumen's draws into the TV image) kept in the 16:9 box in its middle
 // (Renderer::box_, draw.cpp). On a 16:9 screen, or with `picture = 16:9`,
 // x = y = scale_: everything as before.
+//
+// With an upscaler (display.ini's upscaler) the TV image is larger
+// than the rest: the TV image and the depth buffer of its 2D layer, and
+// targets copied from them (output targets: output_target()), are
+// output_scale_ times the title's size, every other screen-sized target the
+// render scale (scale_). The game's stretch of its finished scene into the
+// TV image is the upscaler's slot (upscale.cpp); without an upscaler, or
+// with both scales the same, output_scale_ == scale_ and nothing differs.
 
 #include "gpu/backend.h"
+#include "gpu/nr_panel.h"
 #include "gpu/overlay.h"
+#include "gpu/picture_time.h"
 #include "gpu/screen_cover.h"
 #include "host/touch_screen.h"
+#include "gpu/vulkan/camera_cut.h"
 #include "gpu/vulkan/context.h"
 #include "gpu/vulkan/formats.h"
+#include "gpu/vulkan/guest_caches.h"
 #include "gpu/vulkan/jobs.h"
 #include "gpu/vulkan/leave_out.h"
+#include "gpu/vulkan/nr.h"
+#include "gpu/vulkan/nr_guard.h"
+#include "gpu/vulkan/nr_heads.h"
+#include "gpu/vulkan/swapchain_asks.h"
 #include "latte/program.h"
 #include "latte/shader_abi.h"
+#include "latte/shadow_lookup.h"
+#include "latte/traced_light.h"
 #include "latte/translate.h"
 
 #include <algorithm>
@@ -54,15 +72,24 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct shaderc_compiler;
+
+namespace cafe::gpu {
+namespace stage {
+struct Hand;
+}
+struct RoomLight;
+}
 
 namespace cafe::gpu::vk {
 
@@ -95,6 +122,7 @@ struct Image {
 };
 
 // A color or depth buffer the GPU renders into.
+constexpr uint32_t kDepthViewKey = 0x80000000u; // Target::views: the depth aspect alone, as it is
 struct Target {
     uint32_t address = 0;   // of the level/slice rendered to, swizzle removed
     uint32_t format = 0;    // GX2 surface format
@@ -137,6 +165,9 @@ struct Target {
     // in the background).
     uint64_t drawn_frame = UINT64_MAX - 1;
     bool redrawn = false;
+    // A depth buffer whose stencil's top bit holds the upscaler's marks
+    // (Renderer::UpscaleMotion::kMark).
+    bool marked = false;
 };
 
 struct Texture {
@@ -184,7 +215,11 @@ struct ShaderModule {
     bool cached = false; // its SPIR-V came from the disk cache
     uint64_t glsl_hash = 0; // of its GLSL: the name of its SPIR-V in the disk cache
     mutable JobPool::Ref job;
-    uint64_t record_key = 0; // its key in the shaders' record (draw.cpp): the shader's it was made for
+    bool rays = false;       // a pixel shader with ray traced shadows (latte/shadow_lookup.h)
+    bool light = false;      // and one with the traced light in the title's place (latte/traced_light.h)
+    latte::LitBy lit_by = latte::LitBy::kNothing;
+    bool reads_light = false; // (its text does: some only lost the old light)
+    uint64_t record_key = 0; // its key in the shaders' record (draw.cpp): the shader's it was made for (a title's; 0: another form)
 };
 
 struct Pipeline {
@@ -193,6 +228,9 @@ struct Pipeline {
     const ShaderModule* vs = nullptr;
     const ShaderModule* ps = nullptr;
     mutable JobPool::Ref job;
+    uint32_t state[22] = {};    // what else it bakes in, as the shaders' record keeps it (draw.cpp)
+    mutable uint32_t noted = 0; // for which stage it was noted last (Renderer::note_use)
+    mutable bool unseen = false; // begun by a draw nobody saw (draw_unseen): no picture was shown without it yet
 };
 
 class Renderer final : public Backend {
@@ -201,6 +239,7 @@ public:
     ~Renderer() override;
     const char* name() const override { return "Vulkan"; }
     void draw(const Registers& regs, const Draw& draw) override;
+    void draw_unseen(const Registers& regs, const Draw& draw, bool fight) override;
     void clear_color(const Registers& regs, const gx2::ColorBuffer& buffer, const float rgba[4]) override;
     void clear_depth_stencil(const Registers& regs, const gx2::DepthBuffer& buffer, uint32_t flags, float depth,
                              uint32_t stencil) override;
@@ -220,6 +259,7 @@ public:
     void wait_for(uint64_t value) override;
     uint32_t frames_per_frame() const override { return frames_per_frame_; }
     bool want_replays() override;
+    bool draws_extra_frames() override { return !generates_frames(); }
     bool logs_frames() override;
     bool want_view_replay() override;
     void begin_replay(uint32_t n) override;
@@ -241,6 +281,9 @@ private:
     // `shared`: used by the presentation queue too (concurrent sharing).
     Image create_image(VkFormat format, VkImageAspectFlags aspect, uint32_t width, uint32_t height, uint32_t layers,
                        uint32_t levels, VkImageUsageFlags usage, VkImageViewType view_type, bool shared = false);
+    // Without the renderer's own commands, for another thread's: `ready` turns it to the general layout.
+    Image make_image(VkFormat format, VkImageAspectFlags aspect, uint32_t width, uint32_t height, uint32_t layers, uint32_t levels,
+                     VkImageUsageFlags usage, VkImageViewType view_type, bool shared, VkImageMemoryBarrier2& ready);
     void destroy_image(Image& image);
     void end_rendering();
     uint64_t stamp() { return ++events_; }
@@ -281,8 +324,30 @@ private:
     // when the scales differ.
     void copy_target_region(const Target& src, const Image& dst, Scale dst_scale, uint32_t dst_layer,
                             uint32_t width, uint32_t height);
-    bool upscaled_size(uint32_t width, uint32_t height) const;
+    // The screen's size (1280x720) or one of its halvings (targets.cpp).
+    bool screen_sized(uint32_t width, uint32_t height) const;
+    // The scale of a target's image: 1 but for screen-sized ones, which are
+    // screen_scale_, or output_screen_scale_ for output targets.
+    Scale target_scale(uint32_t address, bool depth, uint32_t width, uint32_t height) const;
     uint32_t image_rows(uint32_t height, Scale scale) const;
+    // With the TV image larger than the rest (split_): the targets at the
+    // output scale, by address (colour or depth): the TV image's, the depth
+    // buffer of its 2D layer, targets copied from them. promote_to_output
+    // adds one and makes its images again at the output scale.
+    bool output_target(uint32_t address, bool depth) const {
+        for (const auto& [a, d] : output_targets_) {
+            if (a == address && d == depth) return true;
+        }
+        return false;
+    }
+    void promote_to_output(const Target& t, const char* why);
+    std::vector<std::pair<uint32_t, bool>> output_targets_;
+    // Targets not at the scale target_scale() gives them, made again at it
+    // (all, or those at `address`), and what was copied from them found again.
+    void rescale_targets(bool all, uint32_t address = 0, bool depth = false);
+    uint32_t scene_depth_address_ = 0; // the 3D scene's depth buffer (upscale.cpp): never the TV image's
+    uint64_t mixed_texture_draws_ = 0; // draws sampling textures of two scales (statistics)
+    bool upscale_trace_ = false;       // TTT2_UPSCALE_TRACE=1: what the upscaler does, logged
     // A clear is kept with its target until something uses the image: a
     // pass into it begins with the clear (free on a tile-based GPU, which
     // else fills its tiles from an image just cleared); before anything
@@ -396,7 +461,8 @@ private:
 
     // ---------------------------------------------------- draws (draw.cpp)
     const ShaderModule* shader(latte::Stage stage, uint32_t address, uint32_t size, uint32_t fetch_address,
-                               uint32_t fetch_size, const latte::ShaderEnvironment& env);
+                               uint32_t fetch_size, const latte::ShaderEnvironment& env, bool rays = false,
+                               const latte::LightDraw* light = nullptr);
     const latte::Program* program(uint32_t address, uint32_t size, uint64_t& hash);
     // A draw of a polygon the title registered as still (gpu/still_draws.h): its pass's last-frame slot reads this frame's.
     bool keep_still(const Registers& regs, const Draw& d, latte::abi::DrawConstants& dc, uint32_t* vb_address);
@@ -404,8 +470,9 @@ private:
     VkPipelineLayout pipeline_layout(uint32_t vs_textures, uint32_t ps_textures, bool vs_registers, bool ps_registers,
                                      uint32_t vs_blocks, uint32_t ps_blocks);
     // Bytes at a device address in a buffer a draw can bind them from
-    // (guest memory, a frame record's copies, the upload ring), with what
-    // the CPU sees of them.
+    // (guest memory, a frame record's copies, the upload ring, the video
+    // memory ring of stream-out draws' constants), with what the CPU sees
+    // of them.
     struct DeviceBytes {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
@@ -413,7 +480,8 @@ private:
     };
     bool locate_bytes(VkDeviceAddress address, VkDeviceSize size, DeviceBytes& out) const;
     const Pipeline* pipeline(const Registers& regs, const ShaderModule* vs, const ShaderModule* ps,
-                             const VkFormat* colors, uint32_t color_count, VkFormat depth, uint32_t topology_class);
+                             const VkFormat* colors, uint32_t color_count, VkFormat depth, uint32_t topology_class, bool faded = false);
+    const ShaderModule* no_pixels();
     latte::abi::Buffer buffer_descriptor(uint32_t address, uint32_t size, uint32_t stride) const;
     uint8_t fighter_look(const Registers& regs, const ShaderModule* vs, uint32_t draw_index, uint32_t& look);
     // This frame's draws with a look by their first two vertex buffers (high, low word): the look.
@@ -477,6 +545,14 @@ private:
     void note_stream_writes(const StreamWrites& writes);
     void redirect_vertex_buffers(const ShaderModule* vs, latte::abi::DrawConstants& dc, const uint32_t* vb_address,
                                  uint32_t first, uint32_t last, bool stream_out_draw, GuestRanges& reads);
+    // The guest bytes [lo, hi) the fetches from vertex buffer `b` at `address` can read for the vertex indices
+    // first..last; false: any of it (then all).
+    static bool vertex_bytes(const latte::abi::Buffer& b, uint32_t address, uint32_t extent, uint32_t base_vertex,
+                             uint32_t first, uint32_t last, uint64_t& lo, uint64_t& hi);
+    // Before a draw where the GPU does not see the processor's caches (guest_caches.cpp).
+    void keep_in_step(const ShaderModule* vs, const ShaderModule* ps, const latte::abi::DrawConstants& dc,
+                      const uint32_t* vb_address, uint32_t first, uint32_t last, uint32_t written_buffers,
+                      const uint16_t* written_strides);
     void video_constants(const Registers& regs, const ShaderModule* vs, latte::abi::DrawConstants& dc);
     int copies_back_pending(const GuestRanges& ranges, const StreamWrites& writes) const;
     void forget_written(uint32_t address, uint64_t end);
@@ -518,6 +594,190 @@ private:
         uint64_t checked = 0, checked_bytes = 0, differ = 0;
     } shadow_stats_;
     uint64_t check_logged_ = 0;
+
+    // ----------------------------------------- ray traced shadows (ray_shadows.cpp)
+    // In place of the title's own, with TTT2_RT_SHADOWS=1 or 2 and a device that
+    // has them; else rays_ is null and nothing of it runs.
+    struct RayShadows;
+    RayShadows* rays_ = nullptr;
+    void ray_start();
+    void ray_stop();
+    bool ray_map(const Target* depth) const;
+    void ray_cleared(const Target* depth);
+    // draw.cpp: a draw into the title's shadow map (`plain`: its indices as they are, no quads or loops).
+    void ray_caster(const Registers& regs, const Draw& d, const ShaderModule* vs, const ShaderModule* ps,
+                    const latte::abi::DrawConstants& dc, const uint32_t* vb_address, const Target* depth, bool plain,
+                    VkPrimitiveTopology topology, bool restart, uint32_t draw_index);
+    void ray_open(); // (before the first of them)
+    bool ray_opened() const;
+    void ray_other_draw(bool stream_out); // (one that is not the map's, among them)
+    // draw.cpp: the draw of the map into the picture the scene reads.
+    bool ray_converts(const Registers& regs, const Draw& d, const Target* color, uint32_t color_count, const Target* depth) const;
+    bool ray_convert(const Target* picture);
+    bool ray_leave_out();
+    // draw.cpp: a texture that is the picture though it was left out, and the picture made after all.
+    bool ray_missing(const Texture& t) const;
+    void ray_fill();
+    VkPipeline ray_compute(const char* glsl, VkPipelineLayout layout);
+    // Images made and textures loaded, counted: work a command buffer holds besides its draws.
+    uint64_t side_work_ = 0;
+    void ray_make_alpha();
+    void ray_copy_alpha();
+    void ray_note(const Registers& regs, const Draw& d, const ShaderModule* vs, const ShaderModule* ps,
+                  const latte::abi::DrawConstants& dc, const uint32_t* vb_address, const Target* depth, bool plain,
+                  VkPrimitiveTopology topology, bool restart, uint32_t draw_index);
+    bool ray_build(const Target* picture);
+    void ray_make_picture();
+    void ray_give_up(const char* why);  // for good: rays_ is null then
+    void ray_forget(const Target* t);   // a target that goes
+    void ray_free();
+    void report_ray_failure(const char* why);
+    // draw.cpp: a draw that reads it, and what its shader with rays needs.
+    bool ray_wanted(const Registers& regs) const;
+    void ray_give(const ShaderModule* vs, latte::abi::DrawConstants& dc);
+    bool ray_skinned(const ShaderModule* vs, const latte::abi::DrawConstants& dc) const;
+    bool ray_share() const;
+    latte::RayLook ray_look() const;
+    void ray_kept(); // (one whose shader is not of the known form: the map)
+    void ray_statistics();
+    bool ray_on() const;
+    void ray_structure(VkDeviceAddress& structure, VkDeviceAddress& casters);
+    // What the structures and their tables name (the fighters' vertices, a
+    // stage's tiles, pictures) is the title's or the stage's, and goes when a
+    // fight is over. So all of it counts for the pass it was built in, and no longer:
+    void ray_pass();                  // the next pass: nothing is built for it yet
+    void ray_used();                  // (what is recorded now reads them)
+    uint64_t ray_last_use() const;    // the last submission that builds or reads them (a stage's tiles are among them)
+    void ray_let_go(const Buffer& b); // that buffer goes: an extra frame of the last one is not to look for it
+    void picture_gone(VkImageView view); // (a texture's or target's)
+    void ray_picture_gone(VkImageView view);
+    struct LightPlace;
+    struct MovingThing {
+        VkDeviceAddress vertices = 0, indices = 0, buffer = 0; // vertex 0's place; three words a triangle; the vertices' buffer
+        uint64_t buffer_size = 0;
+        uint32_t stride = 0, triangles = 0, first = 0, last = 0;
+        uint32_t index_address = 0, index_count = 0, base_vertex = 0; // the title's draw
+        uint8_t cull = 0; // 1 front, 2 back
+        bool counter_clockwise = true, tested = false, strands = false;
+        bool loose = false; // a broken piece of the stage
+        bool snow = false;  // a block of the deep snow: lit as ground is
+        bool ground = false; // of a tile of the stage's field: `picture` and `corners` are known
+        uint32_t ground_part = 0;
+        const LightPlace* place = nullptr; // (whose tile it is: the title may show another of the stage's by now)
+        bool thin = false;   // light comes through it
+        float world[16] = {};
+        // One of the stage's people: with its picture, and where its coordinates in it are.
+        bool person = false;
+        VkImageView picture = VK_NULL_HANDLE;
+        VkDeviceAddress corners = 0;
+        uint32_t corner_stride = 0;
+    };
+    void ray_things(std::vector<MovingThing>& out) const;
+    // A tile of ground that repeats (RoomLight::Field), where it is now: its
+    // structure and its parts, from `first` on (light_ground_part).
+    struct GroundTile {
+        const LightPlace* place = nullptr;
+        VkDeviceAddress structure = 0;
+        uint32_t first = 0, parts = 0;
+        float world[16] = {};
+    };
+    void light_ground(std::vector<GroundTile>& out) const;
+    const latte::RayCaster& light_ground_part(const LightPlace& place, uint32_t part, MovingThing& thing) const;
+    bool light_ground_note(const Draw& d, const float* world, bool faded, const std::function<const float*()>& start);
+    bool light_painted(const Draw& d) const;
+    void light_flare(const Registers& regs, const Draw& d, const latte::abi::DrawConstants& dc);
+    void light_pulse(const Registers& regs, const Draw& d, const latte::abi::DrawConstants& dc);
+    void ray_loose(const Draw& d, const latte::abi::DrawConstants& dc, const uint32_t* vb_address, const float* world);
+    void ray_hair(const Draw& d);
+    // The stage's people, whom the title's shadow map does not know (traced light).
+    void ray_written(uint32_t address, uint32_t stride, uint32_t vertices); // vertices the GPU writes
+    void ray_person(const Registers& regs, const Draw& d, const ShaderModule* vs, const latte::abi::DrawConstants& dc, const uint32_t* vb_address,
+                    bool plain, VkPrimitiveTopology topology, bool restart);
+    void ray_people();
+    void ray_drawn(const Draw& d, bool blended);
+    bool ray_see_through(const Draw& d) const;
+
+    // --------------------------------------------- traced light (ray_light.cpp)
+    // In place of all the title's, with TTT2_RT_LIGHT=1 or 2, a device that can
+    // and the stage's room; else light_ is null, or light_on() false.
+    struct RayLight;
+    RayLight* light_ = nullptr;
+    void light_start();
+    struct LightMaking; // a stage's room made from its files while the title loads it
+    LightMaking* light_making_ = nullptr;
+    void light_make();
+    void light_make_one(const stage::Hand& hand); // (the making's thread)
+    void light_want(const stage::Hand& hand);
+    bool light_settled() const;
+    void light_scene();
+    void light_watch(const ShaderModule* vs, const latte::abi::DrawConstants& dc);
+    void light_made(); // (at a pass's start: what is ready is taken into use)
+    // The fighters' intros (gpu/studio.h): while one is on their studio is in light_, and the stage's room stands aside.
+    void light_studio_make(); // (the making's thread)
+    void light_studio_tables();
+    void light_studio();      // (at a pass's start: whether one is on)
+    void light_wall(const Registers& regs, const uint32_t* indices, const ShaderModule* ps, const latte::abi::DrawConstants& dc, const uint32_t* vb_address, const Target* color, const Target* depth);
+    void light_hand_on(RayLight* from, RayLight* to);
+    RayLight* light_load(const RoomLight& room, std::string& why, RayLight* with_passes = nullptr); // any thread; that one is filled, or freed
+    void light_passes(RayLight& light, uint32_t pictures, bool bursts, bool beams);
+    void light_free(RayLight* light); // (once every submission that read any of it is done: it waits for those)
+    void light_free(LightPlace* place);
+    LightPlace* light_fill(const RayLight& light, const RoomLight& room, const LightPlace* other, bool refuse);
+    bool light_ground_build(LightPlace& place, const std::function<void(const std::function<void(VkCommandBuffer)>&)>& run);
+    bool light_frames(RayLight& light);
+    void light_set(LightPlace& place);
+    void light_place(latte::TracedFrame& t, const LightPlace& place, bool bursts_in_air) const;
+    void light_eye(latte::TracedFrame& t, const LightPlace& place) const;
+    void light_thrown_note(const ShaderModule* vs, const latte::abi::DrawConstants& dc);
+    void light_thrown(latte::TracedFrame& t) const;
+    bool light_own_look(const Draw& d) const;
+    VkPipeline light_draw_pipeline(VkPipelineLayout layout, const std::string& vertex, const std::string& fragment, bool lay_on = false, VkFormat format = VK_FORMAT_R32_UINT);
+    void light_moving(const latte::TracedFrame& t);
+    void light_beams(const Target* color);
+    const Target* light_scene_owes() const;
+    bool light_things(latte::TracedFrame& t, const Buffer& tables);
+    void light_clock(const ShaderModule* vs, const latte::abi::DrawConstants& dc);
+    void light_fighter(const ShaderModule* vs, const ShaderModule* ps, const Registers& regs, const Draw& d, const latte::abi::DrawConstants& dc, VkImageView picture);
+    void light_stamp(uint32_t part, bool end);
+    void light_begin_draw(const latte::TracedFrame& t, VkPipeline pipeline);
+    void light_stop();
+    bool light_on() const;
+    void light_failed(); // (this pass has the title's light)
+    void light_pass(bool over = false); // the next pass: a frame's, an extra frame's (over: one of the title's ended)
+    // draw.cpp: whether a draw's pixel shader gets it; what the shader reads.
+    // `unseen`: the draw is not made (draw_unseen).
+    bool light_wanted(const Registers& regs, const Draw& d, const ShaderModule* vs, const Target* color, const Target* depth, latte::LightDraw& draw, bool& skip, bool unseen = false);
+    // The same in the light the draw is going to have: an intro's, or the coming fight's (`broken`: in the stage's second place).
+    bool light_wanted_then(const Registers& regs, const Draw& d, const ShaderModule* vs, const Target* color, const Target* depth, bool fight, bool broken, latte::LightDraw& draw, bool& skip);
+    bool light_in_studio() const; // a fighter's intro is on
+    void light_note(const Registers& regs, const Draw& d, const ShaderModule* vs, const latte::abi::DrawConstants& dc, const uint32_t* vb_address,
+                    const Target* color, const Target* depth);
+    bool light_give(const Registers& regs, const Draw& d, const ShaderModule* vs, const ShaderModule* ps, latte::abi::DrawConstants& dc,
+                    const Target* color, const Target* depth, Scale scale, const float jitter[2]);
+    bool light_size(uint32_t width, uint32_t height);
+    void light_room(const latte::TracedFrame& t);
+    void light_left_out();
+    // Where the stage stands, as last seen; a place in the world -> one in it.
+    void light_stage(float out[16]) const;
+    size_t light_shows() const;
+    bool light_from_stage(const float world[16], float out[16]) const;
+    void light_ride_known() const;
+    void light_ride(float out[3]) const;
+    void light_statistics();
+    // With TTT2_CHECK_ADDRESSES (memory_watch.h), before each submission: every
+    // address in the tables its commands read is one that lives.
+    void check_addresses();
+    void ray_check();
+    void light_check();
+    void check_found(const std::string& what);
+    void check_bytes(const char* what, VkDeviceAddress address, VkDeviceSize bytes);
+    void check_structure(const char* what, VkDeviceAddress address);
+    // A view as wide as its picture, at a size where that is no whole number of
+    // pixels: the last column's middle would be outside, and stay black.
+    static float light_width(float x, float width, float picture) {
+        const float left = picture - (x + width);
+        return x > -1 && x < 1 && left > 0 && left < 1 ? width + left : width;
+    }
 
     // ---------------------------------------- interpolation (interpolate.cpp)
 public: // record types, shared with interpolate.cpp's helpers
@@ -585,6 +845,7 @@ public: // record types, shared with interpolate.cpp's helpers
     struct Difference {
         uint32_t changed = 0, large = 0, compared = 0, odd = 0;
         double distance = 0;
+        float most = 0; // one float's
         // Nearer: fewer words that are not floats changed, then the floats
         // moved less.
         bool operator<(const Difference& o) const { return odd != o.odd ? odd < o.odd : distance < o.distance; }
@@ -594,6 +855,7 @@ private:
     Difference difference(const FrameRecord& a_frame, const DrawRecord& a, const FrameRecord& b_frame,
                           const DrawRecord& b);
     std::unordered_map<uint64_t, Difference> block_differences_; // (previous, current offset) -> difference
+    static uint32_t shown_per_frame(); // frames to show per frame of the title's, by the settings and the display
     void init_interpolation();
     uint32_t begin_draw_record(const Registers& regs, const Draw& d);
     static constexpr uint32_t kMaxSnapshot = 256u << 10;
@@ -684,10 +946,10 @@ private:
     // ----------------------------------------------- presentation (present.cpp)
     void start_presenter();
     uint32_t take_present_image();
-    uint32_t copy_scan_to_present_image(uint64_t& ready);
+    uint32_t copy_scan_to_present_image(uint64_t& ready, const Image* instead = nullptr);
     void queue_present(uint32_t image, double time, uint64_t ready);
     void show_frame();
-    void show_extra_frame();
+    void show_extra_frame(const Image* generated = nullptr); // (null: the TV image, drawn again)
     void finish_frame_presentation();
     void presenter_main();
     void choose_presentation(double hz);
@@ -696,6 +958,8 @@ private:
     void note_presentation(double scheduled, double presented);
     // `why`: for the log (the first, the window's size, out of date...).
     void create_swapchain(VkFormat image_format, const char* why);
+    SwapchainAnswer try_swapchain(VkFormat image_format, const char* why, uint32_t step, bool old_spent);
+    uint32_t swapchain_step_ = 0; // of swapchain_asks.h: where the last one was made, the next begins there
     // Presents image `index` once its copy (timeline value `ready`) is done;
     // `present_id` > 0 tags the present for present waits. False if the
     // swapchain had to be recreated (nothing was presented).
@@ -829,7 +1093,9 @@ private:
     std::vector<float> swap_delays_;              // GPU thread: swap after its vblank, ms (statistics)
     std::atomic<int32_t> refresh_lead_{0};        // title vblank to the frame's first image, in refreshes
     int64_t frame_due();
-    bool compute_present_ = false;        // presenting from a compute queue with a scaling shader
+    std::atomic<bool> compute_present_{false}; // presenting from a compute queue with a scaling shader
+    void make_present_commands();
+    void present_from_rendering_queue();
     uint32_t present_family_ = 0;
     VkQueue present_queue_handle_ = VK_NULL_HANDLE;
     VkPipelineLayout scale_layout_ = VK_NULL_HANDLE;
@@ -872,30 +1138,519 @@ private:
     VkPipelineLayout overlay_layout_ = VK_NULL_HANDLE;
     VkSampler overlay_sampler_ = VK_NULL_HANDLE;
     std::map<std::pair<VkFormat, bool>, VkPipeline> overlay_pipelines_;
-    OverlayAtlas overlay_atlas_, overlay_hud_atlas_, overlay_pointer_atlas_, overlay_pad_atlas_;
+    OverlayAtlas overlay_atlas_, overlay_hud_atlas_, overlay_pointer_atlas_, overlay_pad_atlas_, overlay_panel_atlas_;
+    std::string panel_capture_;    // TTT2_CAPTURE_FIGHT: the capture to save again with neural rendering's panel
     int64_t overlay_capture_ = -1; // TTT2_CAPTURE: the TV capture to save again with the overlay
+
+    // ------------------------------- upscaler (upscale.cpp, upscale_motion.cpp)
+    // With an upscaler chosen (upscaler_): its slot is the game's stretch of
+    // its finished 3D scene (the composite, at the render scale) into the
+    // TV image (at the output scale), once a frame that drew a scene, and
+    // once in each of its extra frames (interpolate.cpp's replays)
+    // (upscale.cpp says which draws are which). There the frame's motion
+    // vectors are made (upscale_motion.cpp) and upscale_dispatch() runs:
+    // the upscaler writes `output` (or a debugging view does:
+    // TTT2_UPSCALE_MV_DEBUG), which is copied into the TV image, and the
+    // stretch is left out; or it does not (no upscaler running) and our
+    // bilinear stretch writes `output` in its place (the game's samples the
+    // nearest texel), the next frame starting without history.
+    // An upscaler of one picture (GSR 1, or the bilinear stretch chosen as
+    // such) needs none of that: upscale_spatial() draws the scene into the
+    // TV image itself, in the stretch's place.
+public: // (upscale.cpp's helpers use them)
+    struct UpscaleFrame {
+        // The game's finished scene: its image at the render scale, a view
+        // of it (identity swizzle), the part of it the stretch shows (in
+        // image pixels: the title's dynamic width is the whole image's).
+        const Image* colour = nullptr;
+        VkImageView colour_view = VK_NULL_HANDLE;
+        VkRect2D colour_rect{};
+        // The scene's depth (D32_SFLOAT_S8_UINT: near 0, far 1, infinite
+        // far, not inverted) and a view of its depth aspect alone; null
+        // without one. As large as the colour.
+        const Image* depth = nullptr;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        // Motion vectors (R16G16_SFLOAT, render_size): where each pixel's
+        // point was in the last frame minus where it is now, in render
+        // pixels, y down, without the jitter. Null without (no camera found).
+        const Image* motion = nullptr;
+        // Where this frame's picture has nothing of the last one's though the
+        // vectors do not say so (R8, 1 there; as large as the motion). Null: nowhere.
+        const Image* reactive = nullptr;
+        VkExtent2D render_size{}, output_size{};
+        // What the upscaler writes, all of it: R8G8B8A8_UNORM (storage,
+        // sampled, transfer), output_size, layout GENERAL; copied into the
+        // TV image after it.
+        const Image* output = nullptr;
+        // This frame's jitter (the scene's draws moved by it: +x right, +y
+        // down, in render pixels) and its count of steps; no history (a cut,
+        // a frame without vectors or slot before it, a new size), or none of
+        // the upscaler's alone (it did not make the last picture); the time
+        // since the last picture of its history.
+        float jitter[2] = {};
+        uint32_t jitter_phases = 1;
+        bool reset = true, restart = true;
+        float frame_ms = 0;
+        // The scene's camera: its near and far (world units, cm; far
+        // infinite: 0), vertical field of view (radians); 0 unknown.
+        float camera_near = 0, camera_far = 0, camera_fov_y = 0;
+        float view_space_to_meters = 0.01f;
+    };
+    // A scene draw's world matrix (upscale_motion.cpp), and which draw.
+    struct UpscaleWorld {
+        const ShaderModule* shader;
+        uint32_t count;
+        float m[16];
+        int32_t last; // the same draw of the last frame (its place in the list; -1: none)
+        bool moved;   // its matrix is not that one's
+        bool skinned = false;    // its vertices are ones a stream-out draw made this frame:
+        uint32_t vertices[4] = {}; // where (latte::abi::Buffer), kept for the next frame's vectors
+        uint32_t base_vertex = 0;
+        float cell[4] = {};      // the part of its texture it shows: offset x, y, size x, y
+    };
+    // A camera as the title's constants hold it: 4 x 4, row vectors (a point
+    // p is p x M), each row's four floats in turn.
+    struct UpscaleCamera {
+        float view[16];      // world -> view
+        float projection[16];
+        float last_view[16]; // the last frame's view
+    };
+    // One of the velocity pass's draws, to draw again (upscale_motion.cpp):
+    // its vertex buffers (latte::abi::Buffer: device address, size, stride),
+    // its indices (where they are in the upload ring, and the chunk's turn
+    // then: Renderer::ring_turns_) and the camera it was drawn with.
+    struct UpscaleMotionDraw {
+        uint32_t current[4], last[4]; // this frame's skinned vertices, the last frame's
+        uint32_t base_vertex = 0;
+        uint32_t count = 0;          // its indices; or vertices without them
+        VkDeviceSize first = 0;      // the first of them, in the ring (bytes)
+        uint64_t turn = 0;
+        bool indexed = false, restart = false;
+        VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkCullModeFlags cull = VK_CULL_MODE_NONE;
+        VkFrontFace front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        uint32_t camera = 0; // in UpscaleMotion::cameras
+        // Not the velocity pass's but a scene's draw (a person of the stage):
+        // its world matrix, the last frame's and that one's base vertex.
+        bool stage = false;
+        // One of its flat pictures (a crowd's people) that changed to another
+        // cell of its texture: nothing of the last frame's is in it.
+        bool changed = false;
+        uint32_t last_base_vertex = 0;
+        float world[16] = {}, last_world[16] = {};
+    };
+    // What the upscaler has seen: its last picture (a title frame's or an
+    // extra frame's: one history for both, in the order they are drawn), the
+    // title frame that is of, its sizes; its camera and its scene draws'
+    // world matrices (upscale_motion.cpp).
+    struct UpscaleHistory {
+        uint64_t frame = UINT64_MAX;
+        bool extra = false;
+        bool upscaled = false; // by the upscaler (else our stretch, its history not of it)
+        VkExtent2D render_size{}, output_size{};
+        uint64_t camera_frame = UINT64_MAX, worlds_frame = UINT64_MAX;
+        UpscaleCamera camera{};
+        std::vector<UpscaleWorld> worlds;
+        // The last title frame's camera and its step to it (for the cut test).
+        uint64_t title_frame = UINT64_MAX, step_frame = UINT64_MAX;
+        UpscaleCamera title{};
+        CameraStep step{};
+    };
+
+private:
+    // At the start: with an upscaler chosen, its FFX context made (FSR's
+    // shaders compiled the first time, kept in the cache folder after).
+    void upscale_start();
+    void upscale_stop(); // (its FFX context destroyed, the GPU idle)
+    // draw.cpp: a draw of the 3D scene (jittered, and noted: the slot comes
+    // after the scene).
+    void upscale_scene_draw(const Target* color, const Target* depth);
+    // draw.cpp: the slot's draw? (Into the TV image alone, without a depth
+    // buffer, sampling `picture`, a render target's.) True: done in its
+    // place, the draw left out.
+    bool upscale_slot(const Registers& regs, const Draw& d, const ShaderModule* ps, const Target& tv,
+                      const Texture& picture);
+    // The upscaler itself (FSR), in the slot: writes frame.output whole and
+    // says true, or false (our bilinear stretch).
+    bool upscale_dispatch(const UpscaleFrame& frame);
+    float* upscale_sharpness(); // FSR's sharpening, 0 to 1, from the next frame on; null: no FSR
+    // Into frame.output: 3 the picture stretched (bilinear), 1 and 2
+    // TTT2_UPSCALE_MV_DEBUG's views of the vectors and the depth.
+    bool upscale_show(const UpscaleFrame& frame, int mode);
+    // Frame generation (framegen.cpp): the extra frames made by FSR from the
+    // finished ones instead of drawn.
+    struct FrameGen;
+    FrameGen* framegen_ = nullptr; // (null: extra frames are drawn, or there are none)
+    bool generates_frames() const { return framegen_ != nullptr && framegen_rest_ == 0; }
+    bool framegen_wanted_ = false; // asked for, with extra frames to make
+    bool generating_ = false;
+    void framegen_start();
+    void framegen_stop();
+    void framegen_off(const std::string& why); // (extra frames are drawn from here on)
+    std::string framegen_failed_;              // why it goes off at this swap; empty: it does not
+    // Too slow for the graphics card in two tries: drawn ones for a while
+    // (title frames left of it; 0: none), then one more try, which rests it
+    // twice as long if it does not fit either (at first a minute, at most 16).
+    static constexpr uint32_t kRest = 3600, kLongestRest = 16 * kRest;
+    uint32_t framegen_rest_ = 0, framegen_next_rest_ = kRest;
+    bool framegen_slow_ = false; // it goes to rest at this swap
+    void framegen_rest(const std::string& why);
+    void framegen_unused();
+    void framegen_wake(); // each frame of the rest: its end
+    void forget_extra_frame_times();
+    bool framegen_create(FrameGen& x, VkExtent2D render, VkExtent2D output, std::string& why);
+    void framegen_prepare(const UpscaleFrame& frame);
+    bool framegen_make();
+    void show_generated();
+    void framegen_statistics();
+    // GSR 1 or the bilinear stretch, chosen (upscale_.spatial): `part` of
+    // `colour`'s image drawn over the whole picture in the TV image.
+    void upscale_spatial_start();
+    void upscale_spatial(const Image& colour, VkRect2D part, Target& tv, VkExtent2D output);
+    void upscale_swap();   // at the swap: the frame counted, the next frame's jitter
+    // A pass over a title frame's draws begins: the frame itself (phase 0),
+    // or its extra frame `phase` (from begin_replay); not `active`, one the
+    // upscaler stays out of (the view window's replay, a bench).
+    void upscale_begin(uint32_t phase, uint64_t frame, bool active);
+    void upscale_report(); // every 10 s (TTT2_UPSCALE_TRACE=1)
+    void upscale_statistics(); // every 10 s with an upscaler chosen: its frames, GPU time, fallbacks
+    struct Upscale {
+        // FSR through AMD's FFX API (upscale.cpp): the implementation, its
+        // context, its sizes, GPU time.
+        struct Ffx;
+        Ffx* ffx = nullptr;
+        // An upscaler of one picture (upscale_spatial_start): its pipeline, GPU time. Null: not the one chosen.
+        struct Spatial;
+        Spatial* spatial = nullptr;
+        bool jitter_on = false;    // this frame's scene jittered: FSR runs (or TTT2_UPSCALE_JITTER_TEST=1)
+        bool jitter_test = false;  // TTT2_UPSCALE_JITTER_TEST=1: jittered with no upscaler to run
+        bool dynamic = false;      // it takes a new render size without losing its history
+        int debug = 0;             // TTT2_UPSCALE_MV_DEBUG: 1 the vectors, 2 the depth, 3 the colour alone
+        bool game_fallback = false; // TTT2_UPSCALE_FALLBACK=game: the game's stretch where the upscaler does not run
+        // The pass being drawn (upscale_begin): each has a number; the title
+        // frame it draws; which of the frames shown for that.
+        uint64_t pass = 0, frame = 0;
+        uint32_t phase = 0;
+        bool active = true;
+        UpscaleHistory history;
+        uint64_t output_frame = UINT64_MAX; // the title frame whose picture `output` holds
+        bool ran = false, ran_cut = false;  // made by the upscaler; it was a cut
+        // This pass's: its scene (the last scene draw's stamp, its target
+        // and depth), its slot.
+        uint64_t scene_pass = UINT64_MAX, scene_stamp = 0;
+        const Target* scene_target = nullptr;
+        uint32_t scene_width = 0; // the scene target's image width (for the phase count)
+        uint64_t slot_pass = UINT64_MAX;
+        const char* missed = nullptr; // why a draw that might have been the slot was not
+        // The jitter of this pass's scene draws (a title frame's is set at
+        // the swap before it, an extra frame's as it begins).
+        float jitter[2] = {};
+        uint32_t jitter_index = 0, jitter_phases = 1;
+        bool jittered = false; // this frame's scene draws were
+        // The next title frame's; whether the last one was jittered, from which place in the sequence.
+        float next_jitter[2] = {};
+        bool next_jitter_on = false, shown_jittered = false;
+        uint32_t shown_index = 0;
+        Image output;              // UpscaleFrame::output
+        VkPipelineLayout show_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout show_set = VK_NULL_HANDLE;
+        VkPipeline show_pipeline = VK_NULL_HANDLE;
+        VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+        // Counters (TTT2_UPSCALE_TRACE): frames, with a scene, slots found,
+        // the upscaler run, scenes without a slot, jittered frames, resets.
+        uint64_t frames = 0, scenes = 0, slots = 0, dispatched = 0, no_slot = 0, jittered_frames = 0, resets = 0;
+        uint64_t fallbacks = 0; // slots where our bilinear stretch took the upscaler's place
+        uint64_t window_frames = 0, window_fallbacks = 0; // the same for upscale_statistics()
+        uint32_t window_narrow = 0, window_wide = 0; // the scene's width in it, in the title's columns (640 to 1280)
+        // Extra frames (upscale_statistics()): upscaled, and those that showed their title frame's picture.
+        uint64_t window_extra = 0, window_repeated = 0;
+        uint64_t slot_shader = 0; // the last slot's pixel shader (TTT2_UPSCALE_TRACE: logged when it changes)
+        uint64_t promoted = 0;
+        const char* last_missed = nullptr;
+    } upscale_;
+    // FSR's context for these largest sizes, from x.api (x.context: null when it cannot be made, and why).
+    bool upscale_create(Upscale::Ffx& x, VkExtent2D render, VkExtent2D output, std::string& why);
+    // Its motion vectors (upscale_motion.cpp): what the frame's draws give
+    // (draw.cpp: the velocity pass's draws, the scene's camera, depth and
+    // viewport), made in the slot.
+    void upscale_motion_start();
+    // (True: one of the velocity pass's, noted.)
+    // `vertices`: vertex buffer 1's guest address.
+    bool upscale_motion_draw(const Registers& regs, const ShaderModule* vs, const latte::abi::DrawConstants& dc,
+                             uint32_t vertices, const Target* color, const Target* depth, bool scene, Scale pass_scale, bool indexed,
+                             VkDeviceSize index_offset, uint32_t count, VkPrimitiveTopology topology, bool restart,
+                             uint32_t draw_index);
+    // From a stream-out draw: it writes skinned vertices from this guest address on.
+    void upscale_motion_skinned(uint32_t address);
+    // A replayed draw's constants where the CPU can read them (null: not there).
+    const uint8_t* replayed_constants(const latte::abi::Buffer& buffer, uint32_t size) const;
+    // Whether the scene's draws are noted: for the upscaler's slot, or for
+    // neural rendering's vectors alone.
+    bool notes_scene() const { return upscaler_ || nr_.on(); }
+    // The pass's vectors for `frame` (motion, depth, the camera, a reset for
+    // a cut), made the first time they are asked for: by neural rendering at
+    // the scene, by the slot for its composed picture, of the same size.
+    // False: none this frame.
+    // `upscaler`: it asks, which has the mask of flat pictures that changed (UpscaleFrame::reactive). The network has
+    // not: its vectors lead out of the picture there, where it finds no history (UpscaleMotion::network).
+    bool upscale_vectors(const Image& colour, UpscaleFrame& frame, bool upscaler = false);
+    // Into upscale_mv_.image for `colour`: what upscale_vectors() keeps.
+    bool upscale_motion_make(const Image& colour, UpscaleFrame& frame);
+    void upscale_motion_dump(const std::string& stem); // TTT2_UPSCALE_MV_DUMP, at a fight capture
+    void upscale_motion_report();
+    // draw.cpp: a draw of the title's velocity pass in a frame whose camera jumped (upscale_motion.cpp): to be left out.
+    bool blurs_a_jump(const Registers& regs, const Target& color);
+    struct BlurCamera {
+        uint64_t frame = UINT64_MAX;
+        CameraStep step; // the title's camera's, over its own last frame
+        bool jump = false;
+    } blur_camera_;
+    // TTT2_STRETCH_CHECK (stretch_check.cpp): the vectors' sizes and the fighters' vertices of every title frame looked at.
+    void stretch_check(uint32_t width, uint32_t height, const Target* depth, float kx, float ky, bool fighters, const UpscaleFrame& frame,
+                       bool cut);
+    void stretch_check_draws(VkDeviceSize records);
+    void stretch_check_report();
+    void stretch_picture(const Image& picture, bool generated); // TTT2_STRETCH_PICTURES
+    struct StretchCheck;
+    StretchCheck* stretch_ = nullptr;
+    VkPipeline upscale_motion_pipeline(int which, VkFormat depth = VK_FORMAT_UNDEFINED);
+    struct UpscaleMotion {
+        bool on = false;       // the draws are noted
+        std::string dump;      // TTT2_UPSCALE_MV_DUMP
+        // This pass's (Upscale::pass): the velocity pass's draws, the
+        // cameras they were drawn with.
+        uint64_t pass = UINT64_MAX;
+        std::vector<UpscaleMotionDraw> draws;
+        // The title frame's skinned vertices (guest addresses, sorted when
+        // asked), and those the velocity pass drew.
+        uint64_t skinned_frame = UINT64_MAX;
+        std::vector<uint32_t> skinned, fighter_vertices;
+        bool skinned_sorted = false;
+        std::vector<UpscaleCamera> cameras;
+        UpscaleCamera camera{}; // the frame's camera (its first velocity draw's, else a scene draw's)
+        int camera_from = 0;    // 0 none, 1 the velocity pass, 2 a scene draw
+        // The title frame's scene draw that had its camera (UINT32_MAX: none
+        // seen): in an extra frame that draw's is the one (the velocity
+        // pass's draws keep the title frame's: not blended).
+        uint32_t camera_draw = UINT32_MAX;
+        const Target* scene_depth = nullptr;
+        float viewport[4] = {};    // the scene's: NDC x scale, x offset, y scale, y offset, in its depth image's pixels
+        float depth_range[2] = {}; // and its depth's: NDC z 0 at offset, scale
+        // The scene's draws' world matrices (which draw: its vertex shader and
+        // vertex count): with the history's, how the stage moved.
+        std::vector<UpscaleWorld> worlds;
+        std::vector<bool> world_used; // the history's matched already, and where to look on from
+        size_t world_next = 0;
+        // The bit of the scene's stencil the vectors keep a mark of their own
+        // in; the title's stencil is the other seven there (Renderer::draw).
+        static constexpr uint32_t kMark = 0x80;
+        int mark = -1; // the draw being made: the bits to leave in the scene's stencil (-1: none)
+        // The pass whose vectors `kept` are (upscale_vectors); whether there are any.
+        uint64_t kept_pass = UINT64_MAX;
+        bool kept_made = false;
+        UpscaleFrame kept;
+        // Made: the frame, what with.
+        uint64_t made = UINT64_MAX;
+        const Image* colour = nullptr;
+        uint32_t width = 0, height = 0; // the picture's
+        bool cut = false;
+        // Their camera's way into the picture: NDC -> its pixels (x scale, x offset, y scale, y offset), and its depth's.
+        float picture_viewport[4] = {}, picture_depth[2] = {};
+        Image no_marks; // 1 x 1, for a scene without a stencil
+        Image image, fighters; // vectors (RG16F), the fighters' mask (R8), the picture's size
+        Image changed;         // UpscaleFrame::reactive
+        Image network;         // the vectors for the neural network, where that is on and a flat picture changed
+        bool network_made = false;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkPipelineLayout camera_layout = VK_NULL_HANDLE, fighter_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout camera_set = VK_NULL_HANDLE, fighter_set = VK_NULL_HANDLE;
+        VkPipeline camera_pipeline = VK_NULL_HANDLE;
+        std::vector<std::pair<VkFormat, VkPipeline>> fighter_pipelines; // by the depth format
+        // GPU time of the vectors' making: timestamps in a ring of pairs.
+        static constexpr uint32_t kTimed = 8;
+        VkQueryPool queries = VK_NULL_HANDLE;
+        bool query_written[kTimed] = {};
+        uint32_t query_next = 0;
+        uint64_t frames = 0, timed = 0, draws_drawn = 0, stage_drawn = 0, cuts_title = 0, cuts_jump = 0, none = 0, scene_cameras = 0;
+        double gpu_ms = 0, gpu_max_ms = 0;
+        double moved_max = 0, turned_max = 0; // the most the camera moved, turned in a frame (not a cut)
+        double stage_turned_max = 0;          // and the stage under it
+        uint32_t moved_at = 0, turned_at = 0; // the battle frames shown then
+    } upscale_mv_;
+
+    // --------------------------------------- neural rendering (nr.h, nr.cpp)
+    // TTT2_NR=1: the plugin's network over the 3D scene before the title's
+    // post effects, or (TTT2_NR_AT=final) over the finished scene, at the
+    // title's stretch of it into the TV image; at the render scale, before
+    // an upscaler.
+    void init_neural();
+    void neural_stop();
+    // draw.cpp: a draw of the 3D scene into `color`: which target is the scene's picture.
+    void neural_scene_draw(const Target* color);
+    // draw.cpp: the first draw after the scene's that reads its picture: on the scene's colour target itself.
+    void neural_scene(const Target& scene);
+    // draw.cpp: the title's stretch of its finished picture, where the network did not run at the scene.
+    void neural_stage(const Texture& picture);
+    // Both: the network over `image` (`origin`'s picture: the target itself,
+    // or a texture's copy of it) whose content stamp is `content`.
+    void neural_run(const Target& origin, const Image& image, uint64_t content, bool itself, bool at_scene);
+    void neural_report(); // the 10 s lines
+    // swap: the test panel's settings (gpu/nr_panel.h) for the next frame, all at once.
+    void neural_apply();
+    void neural_watch();
+    void neural_off(const std::string& why); // no network from here on
+    nr::Guard nr_guard_;
+    bool nr_guard_on_ = false;
+    bool nr_starting_ = true;  // the marker file (gpu/dlss5.h) may still be there
+    double nr_guard_busy_ = 0; // the GPU's time for the title's own frames, read back since the last swap (seconds)
+    nr_panel::Values nr_set_ = nr_panel::kDefaults; // as they are now
+    ttt2_nr_host nr_host_{};
+    double nr_busy_seen_ = 0; // busy_seconds_ at the last frame, for the panel's figure
+    // What comes instead of generated extra frames where there are none: drawn ones would go without the network.
+    const char* instead_of_generated() const {
+        return nr_.on() ? "no extra frames while neural rendering is on" : "extra frames are drawn";
+    }
+    nr::Stage nr_;
+    bool nr_vectors_ = false;              // it takes motion vectors (TTT2_NR_MOTION not 0)
+    bool nr_at_scene_ = true;              // TTT2_NR_AT not final
+    uint64_t nr_scene_frame_ = UINT64_MAX; // the last frame that drew a 3D scene
+    // Its picture: the target most of its scene draws went into (that frame only).
+    const Target* nr_scene_target_ = nullptr;
+    std::array<std::pair<const Target*, uint32_t>, 4> nr_scene_counts_{}; // scene draws a target, this frame
+    const Target* nr_run_target_ = nullptr; // the target the network ran on (in nr_frame_)
+    uint64_t nr_frame_ = UINT64_MAX;       // the last frame the stage took a picture in
+    int nr_last_place_ = -1;               // the last run's: 1 at the scene, 0 at the finished picture
+    float nr_last_jitter_[2] = {};         // and its picture's jitter
+    // The 10 s report: frames that drew a scene, runs at the scene and at
+    // the finished picture, scene draws into the picture after the run.
+    uint64_t nr_scene_frames_ = 0, nr_scene_runs_ = 0, nr_final_runs_ = 0, nr_late_draws_ = 0, nr_late_frames_ = 0;
+    uint64_t nr_late_frame_ = UINT64_MAX;
+    std::unordered_map<VkImage, uint64_t> nr_processed_; // a picture's image -> its content stamp, processed
+    // The heads' run of their own (nr_heads.h, nr_heads.cpp): their picture
+    // made from the scene's before the first run, the network on it in an
+    // instance of its own, its change put back over the first run's.
+    void neural_heads_start(const ttt2_nr_host& host, bool asked = false); // `asked`: whatever TTT2_NR_HEADS says
+    void neural_heads_stop();
+    // Which heads this frame, their picture and its vectors. False: none.
+    bool neural_heads_make(const Image& image, const UpscaleFrame& vectors, const float (&jitter)[2], bool cut);
+    void neural_heads_run(const Image& image, const UpscaleFrame& vectors, const float (&jitter)[2]);
+    void neural_heads_report();
+    struct NeuralHeads {
+        bool on = false;
+        uint32_t width = 1280, height = 720; // their picture (TTT2_NR_HEADS_ROWS)
+        int show = 0;                        // TTT2_NR_HEADS_SHOW
+        bool wanted = true;                  // the panel's switch: without it no head is taken (the bodies may still be)
+        float body = 1;                      // TTT2_NR_BODY: how much of the first run's darkening the fighters keep
+        bool trace = false;
+        nr::Stage stage;
+        nr::HeadBoxes boxes;
+        float distance[nr::kHeads] = {};
+        float shown[nr::kHeads] = {-1, -1, -1, -1};
+        uint64_t made = UINT64_MAX; // the title frame whose heads are in the picture
+        Image before, given, picture, motion, result;
+        // How much of each head shows: counted on the GPU, read some frames later.
+        static constexpr uint32_t kCounts = 4;
+        Buffer counts;
+        uint64_t count_frames = 0;
+        uint32_t counted[kCounts] = {}; // which heads were
+        VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+        VkPipelineLayout make_layout = VK_NULL_HANDLE, blend_layout = VK_NULL_HANDLE, count_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout make_set = VK_NULL_HANDLE, blend_set = VK_NULL_HANDLE, count_set = VK_NULL_HANDLE;
+        VkPipeline make_pipeline = VK_NULL_HANDLE, blend_pipeline = VK_NULL_HANDLE, count_pipeline = VK_NULL_HANDLE;
+        VkDeviceSize records = 0; // this frame's, in the upload ring
+        uint64_t frames = 0, runs = 0, resets = 0, seen[nr::kHeads + 1] = {};
+    } nr_heads_;
+    // The stage's run of its own (nr_scenery.cpp): over the finished picture,
+    // in another look, the fighters left as they are.
+    void neural_scenery_start(const ttt2_nr_host& host, bool asked = false); // `asked`: whatever TTT2_NR_STAGE says
+    void neural_scenery_stop();
+    // draw.cpp: the title's stretch of its finished picture, the network's other runs done.
+    void neural_scenery(const Texture& picture);
+    void neural_scenery_report();
+    // After the first run, at the scene: its glow on the stage beside the fighters. `before`: the picture as drawn.
+    void neural_scenery_edges(const Image& image, const Image& before, const UpscaleFrame& vectors, const float (&jitter)[2]);
+    bool neural_scenery_result(const Image& like); // n.result, of its size
+    VkPipeline neural_pipeline(const char* source, uint32_t sampled, uint32_t storage, uint32_t push,
+                               VkDescriptorSetLayout& set, VkPipelineLayout& layout);
+    struct NeuralScenery {
+        bool on = false;
+        bool wanted = true;   // the panel's switch
+        uint32_t rows = 480;  // TTT2_NR_STAGE_ROWS
+        uint32_t every = 1;   // TTT2_NR_STAGE_EVERY: a run in every so many frames
+        float strength = 1;   // TTT2_NR_STAGE_STRENGTH
+        int show = 0;         // TTT2_NR_STAGE_SHOW
+        nr::Stage stage;
+        uint32_t width = 0, height = 0; // the network's picture
+        // The picture without the fighters, and its vectors, each level half the one before.
+        static constexpr uint32_t kLevels = 9;
+        uint32_t levels = 0;
+        Image colour[kLevels], vectors[kLevels];
+        Image given, picture;  // what the last run was given, and made of it
+        Image motion[2];       // where each point was in the last run's picture, the last frame's and this one's
+        Image trusted;         // those for the network: out of the picture where it has no history
+        int now = 0;
+        Image result;          // the picture's size
+        uint64_t frame = UINT64_MAX, done = UINT64_MAX; // the last frame with it; the last looked at
+        uint64_t sequence = 0; // runs, as the network's history counts them
+        uint32_t since = 0;    // frames since the last run
+        float fade = 0;
+        VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+        struct Pass {
+            VkDescriptorSetLayout set = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            uint32_t sampled = 0, storage = 0;
+        } make, down, up, give, blend, near, mend;
+        bool edges = true;     // TTT2_NR_STAGE_EDGES
+        Image beside;          // how much of a pixel's change comes from farther out
+        Image before;          // the picture as drawn, where the heads' run keeps none
+        std::unordered_map<VkImage, uint64_t> processed; // as nr_processed_
+        uint64_t frames = 0, runs = 0, resets = 0, skipped = 0;
+    } nr_scenery_;
+    void neural_scenery_pass(const NeuralScenery::Pass& pass, std::initializer_list<VkDescriptorImageInfo> images,
+                             const void* push, uint32_t bytes, uint32_t across, uint32_t down);
+    void neural_scenery_fill(const void* push, uint32_t bytes);
+    // TTT2_NR_SPLIT=1 (comparison shots): the left half of the picture is put
+    // back as it was before the network, so one frame shows both.
+    Image nr_split_;
+    std::vector<Image> nr_split_old_;
 
     // ------------------------------------------------------ misc (renderer.cpp)
     void load_pipeline_cache();
-    void save_pipeline_cache();
+    void save_pipeline_cache(); // returns at once: written on a thread of its own
+    void drain_cache_writes();
     void capture();
     void save_image(const Image& image, const std::string& path);
     int64_t captured_frame_ = -1; // TTT2_CAPTURE: frame number and index of the last capture
+    std::string fight_capture_; // TTT2_CAPTURE_FIGHT: the last capture (without .png), and of which frame
+    uint64_t fight_captured_frame_ = 0;
     uint32_t captured_index_ = 0;
     uint32_t sequence_left_ = 0, sequence_frame_ = 0; // TTT2_CAPTURE_SEQUENCE: frames still to save
     uint32_t sequence_index_ = 0;                     // and the capture it follows
     bool sequence_saving_ = false;
-    void save_sequence_image(uint32_t n);
+    void save_sequence_image(uint32_t n, const Image* instead = nullptr);
 
-    float scale_ = 1; // upscaling factor of screen-sized targets: 1, 1.5, 2, 3 or 4
+    // Upscaling factor of screen-sized targets: 0.5, 2/3, 0.75, 1, 1.5, 2, 3
+    // or 4 (fitted: the largest float giving the title's 720 rows their
+    // pixels, 480 at 2/3), and of the TV image (the upscaler's output; the
+    // same without an upscaler).
+    float scale_ = 1, output_scale_ = 1;
     // The screen-sized targets' scale by axis: scale_ both on a 16:9
     // picture; x larger for a wider one, y for a higher one (set_picture).
-    Scale screen_scale_;
+    // And the TV image's (output_scale_'s); split_: they differ.
+    Scale screen_scale_, output_screen_scale_;
+    bool split_ = false;
+    bool upscaling_ = false; // an upscaler chosen (display.ini's upscaler)
+    // Its slot, vectors and picture before the 2D layer are wanted: with an
+    // upscaler, or for frame generation (then our stretch makes the picture).
+    bool upscaler_ = false;
     // The 16:9 box of the 2D layer in the TV image, in image pixels (its
-    // top left; scale_ times the title's 1280 x 720), and the picture
-    // (1280 x 720 times screen_scale_, rounded up).
+    // top left and size: output_scale_ times the title's 1280 x 720), and
+    // the picture (1280 x 720 times output_screen_scale_, rounded up).
     int32_t box_x_ = 0, box_y_ = 0;
+    uint32_t box_w_ = 1280, box_h_ = 720;
     uint32_t picture_w_ = 1280, picture_h_ = 720;
+    uint32_t render_w_ = 1280, render_h_ = 720; // the picture at the render scale (screen_scale_)
     void set_picture(float aspect); // (0 or 16/9: the 16:9 picture)
     // The screen's shape changed (the window resized, F11): once it has
     // kept its new shape for a moment, the screen-sized targets and what
@@ -942,7 +1697,9 @@ private:
     bool tv_wide_ = false;
     Context ctx_;
     GuestMemory guest_;
+    GuestCaches caches_; // (on where the GPU does not see guest memory through the processor's)
     UploadRing ring_;
+    uint64_t lost_blocks_ = 0; // uniform blocks read as zeros: in no buffer locate_bytes knows
     // Zeros, the address of an empty buffer in a draw's constants: shaders
     // read buffers without branching on their size (latte/translate.cpp).
     Buffer zeros_;
@@ -1014,12 +1771,18 @@ private:
     std::unordered_map<uint64_t, ProgramEntry> programs_;  // by address/size
     // By program and environment (null: the shader failed), and by
     // translation (shared by the environments that translate alike).
-    std::unordered_map<uint64_t, const ShaderModule*> shaders_;
+    struct KnownShader {
+        const ShaderModule* module = nullptr;
+        uint64_t key = 0;
+        uint32_t noted = 0; // for which stage it was noted last (note_use)
+    };
+    std::unordered_map<uint64_t, KnownShader> shaders_;
     std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules_;
     std::map<std::pair<uint64_t, uint32_t>, VkPipelineLayout> layouts_; // (textures, registers), blocks
     std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> pipelines_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     std::atomic<uint32_t> new_pipelines_{0}; // (workers count too)
+    std::atomic<bool> saving_pipelines_{false}; // being written to the disk (draw.cpp: cache_writer)
 
     // Shaders compiled in the background (display.ini's async_shaders):
     // the compiler and the driver's pipeline compile run on workers, and
@@ -1034,6 +1797,51 @@ private:
     void stop_recorded_shaders();
     std::thread recorded_shaders_;
     std::atomic<bool> recorded_shaders_stop_{false};
+    // With traced light: which shaders the coming fight needs is known from the record (what its stage and its fighters
+    // needed before). They are made while the title loads, on many threads, and taken into use at a frame's end: draw.cpp,
+    // "ahead".
+    struct Ahead;
+    std::shared_ptr<Ahead> ahead_; // what is being made
+    uint64_t ahead_turn_ = 0;      // of gpu/light_wait.h: which fight's
+    uint64_t ahead_said_ = 0;      // and how often one was decided
+    bool ahead_asked_ = false;     // it is still to be begun
+    void ahead_swap();
+    bool unseen_settled();
+    void ahead_begin();
+    std::vector<JobPool::Ref> unseen_jobs_; // what draw_unseen() began
+    std::unordered_map<uint64_t, bool> unseen_panes_; // by the pixel shader's key: one of a fighter's, and not hair
+    std::unordered_set<const Pipeline*> unseen_fades_; // whose faded forms were begun too
+    uint32_t unseen_draws_ = 0, unseen_new_ = 0; // (since the last time some were left: for the log)
+    double unseen_ms_ = 0, unseen_since_ = 0, unseen_there_ = 0;
+    uint64_t unseen_last_ = 0;
+    void ahead_work(Ahead& a);
+    void ahead_shader(Ahead& a, size_t i);
+    void ahead_adopt(Ahead& a);
+    VkPipelineLayout ahead_layout(const ShaderModule& vs, const ShaderModule& ps);
+    std::mutex ahead_layouts_mutex_;
+    std::map<std::pair<uint64_t, uint32_t>, VkPipelineLayout> ahead_layouts_; // (as layouts_', for its threads)
+    JobPool many_;                 // its threads, and those of `together_` below
+    // And what draws need is noted for the stage and its fighters.
+    uint64_t scene_picture_ = UINT64_MAX; // the last title frame with one (light_scene)
+    uint32_t noting_ = 0;          // the number of this stage and these fighters; 0: nothing is noted
+    KnownShader* used_shader_ = nullptr; // shader()'s last
+    // The same shaders without what other draws left in the registers (plain_key(), draw.cpp), and the slots each program samples.
+    std::unordered_map<uint64_t, const ShaderModule*> plain_shaders_;
+    std::unordered_map<uint64_t, uint32_t> program_textures_;
+    void note_use(const ShaderModule* ps, const std::array<KnownShader*, 3>& known, const Pipeline* pipe, bool skinned, bool stream_out);
+    // More new pipelines at once for the lit scene than may be left to the workers (its first picture, of a stage no
+    // record knew): all those threads make them together, not this one one after the other. The draws that need them are
+    // left out, and the picture is not shown.
+    bool together_ = false;        // this draw is of those
+    bool together_left_ = false;   // this picture lacks some
+    std::vector<JobPool::Ref> together_jobs_;
+    uint32_t held_pictures_ = 0;   // so many running were not shown
+    static constexpr uint32_t kMostHeld = 8;
+    // (Whose job a late shader or pipeline is: the light's forms take the driver so long that the few workers would be at
+    // some of them for a second.)
+    JobPool& late_jobs(bool lit) { return together_ || (lit && light_making_ != nullptr) ? many_ : jobs_; }
+    bool picture_held_ = false;    // the last was not
+    bool finish_together();        // at a frame's end. True: it is not to be shown
     uint32_t max_late_pipelines_ = 0;        // new ones go to the workers only while there are fewer
     uint32_t frame_late_pipelines_ = 0, max_frame_late_pipelines_ = 4; // and so many a title frame
     // This draw's shaders and pipeline are made on the gpu thread, at once
@@ -1108,6 +1916,8 @@ private:
     // TTT2_TRACE_FRAME=n: log every command of frame n (counted from 0).
     bool tracing() const { return frame_number_ == trace_frame_; }
     uint64_t frame_number_ = 0;
+    // The title's picture that is drawn, and its moment (an extra frame's: gpu/picture_time.h).
+    PictureTime picture_time() const { return PictureTime::of(frame_number_, replaying_, replay_blend_ && !view_replay_ ? replay_t_ : 1.0f); }
     uint64_t trace_frame_ = UINT64_MAX;
 
     // TTT2_PROFILE_AT=seconds: GPU time of every operation of one frame.

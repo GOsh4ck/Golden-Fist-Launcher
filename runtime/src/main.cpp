@@ -8,12 +8,14 @@
 #include "cafe/vfs.h"
 
 #include "gpu/backend.h"
+#include "gpu/dlss5.h"
 
 #include "host/audio.h"
 #include "host/fast_cores.h"
 #include "host/game_settings.h"
 #include "host/memory_order.h"
 #include "host/window.h"
+#include "host/x86_features.h"
 #include "install.h"
 #include "title/controllers.h"
 #include "title/language.h"
@@ -53,8 +55,8 @@ void usage(const char* argv0) {
                  "  FOLDER (chosen in a dialog when not given) and adds it to the\n"
                  "  application menu; --update copies this executable into the\n"
                  "  install after a rebuild. Saves go to $TTT2_SAVE_DIR, default\n"
-                 "  ~/.local/share/ttt2/save. Fullscreen, the resolution and 120 fps\n"
-                 "  come from $XDG_CONFIG_HOME/ttt2/display.ini (default\n"
+                 "  ~/.local/share/ttt2/save. Fullscreen, the resolution and the\n"
+                 "  frame rate come from $XDG_CONFIG_HOME/ttt2/display.ini (default\n"
                  "  ~/.config/ttt2/display.ini; the launcher's Settings write it),\n"
                  "  read when the game starts. TTT2_FULLSCREEN, TTT2_SCALE and\n"
                  "  TTT2_FPS win over it. --precompile makes ready the shaders the\n"
@@ -100,21 +102,26 @@ bool order_memory() {
     return software;
 }
 
-#if defined(__ANDROID__) && defined(__x86_64__)
-// The generated code is compiled for x86-64-v3 (CMakeLists.txt), as on the
-// PC, where the launcher's builder checks the processor first. Android's
-// x86-64 devices are mostly the emulator, whose default processor lacks
-// AVX2, FMA and BMI2: said here rather than as an illegal instruction. The
-// whole level is asked (x86-64-v2 and AVX, AVX2, BMI1, BMI2, F16C, FMA,
-// LZCNT, MOVBE, as the compiler's runtime tells them), as the compiler may
-// use any of it.
+#if defined(__x86_64__)
+// The generated code is compiled for x86-64-v3 (CMakeLists.txt). The launcher
+// checks the processor before it builds the game, but the program may have
+// been built on another PC, and Android's x86-64 devices are mostly the
+// emulator, whose default processor lacks AVX2, FMA and BMI2: said here rather
+// than as an illegal instruction. The whole level is asked, as the compiler
+// may use any of it. (The runtime itself is compiled for any x86-64.)
 void check_processor() {
-    __builtin_cpu_init();
-    if (!__builtin_cpu_supports("x86-64-v3")) {
-        cafe::fatal("this processor lacks part of x86-64-v3 (AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE,\n"
-                    "  SSE4.2, POPCNT...), which the game program is built for\n"
-                    "  (Android's emulator gives the PC's processor with -qemu -cpu host)");
-    }
+    std::string missing;
+    for (const std::string& name : cafe::host::x86::missing_v3(cafe::host::x86::ask()))
+        missing += (missing.empty() ? "" : ", ") + name;
+    if (missing.empty()) return;
+    cafe::fatal("this processor lacks %s,\n"
+                "  which the game program needs (x86-64-v3: Intel Haswell, AMD Excavator or newer).\n"
+#if defined(__ANDROID__)
+                "  Android's emulator gives the PC's processor with -qemu -cpu host.",
+#else
+                "  On a newer processor, a virtual machine or a setting hides them.",
+#endif
+                missing.c_str());
 }
 #endif
 
@@ -127,7 +134,7 @@ void check_processor() {
 #endif
 int main(int argc, char** argv) {
     using namespace cafe;
-#if defined(__ANDROID__) && defined(__x86_64__)
+#if defined(__x86_64__)
     check_processor();
 #endif
     const bool ordered = order_memory(); // (before any other thread)
@@ -136,6 +143,8 @@ int main(int argc, char** argv) {
         return install::run(std::vector<std::string>(argv + 1, argv + argc));
     }
     if (argc == 2 && std::strcmp(argv[1], "--precompile") == 0) return cafe::gpu::precompile_shaders();
+    if (argc == 2 && std::strcmp(argv[1], "--dlss5-check") == 0) return cafe::gpu::dlss5::check_command();
+    if (argc == 2 && std::strcmp(argv[1], "--dlss5-prepare") == 0) return cafe::gpu::dlss5::prepare_command();
     if (argc >= 2 && std::strcmp(argv[1], "--reduce-fighters") == 0) return cafe::title::fighter_detail::command_line(argc, argv);
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
         usage(argv[0]);
@@ -245,14 +254,26 @@ int main(int argc, char** argv) {
         }
     }
     host::open_audio();
-    if (headless) return run();
+    if (offscreen) host::start_test_keys();
+    if (headless) {
+        const int result = run();
+        gpu::finish_cache_writes();
+        gpu::dlss5::started(); // (a normal end: no crash, however soon)
+        return result;
+    }
     std::atomic<bool> finished{false};
     int result = 0;
     std::thread title([&] {
         result = run();
         finished = true;
     });
-    if (!host::run_event_loop([&] { return finished.load(); })) std::_Exit(0); // window closed
+    if (!host::run_event_loop([&] { return finished.load(); })) { // window closed
+        gpu::finish_cache_writes();
+        gpu::dlss5::started();
+        std::_Exit(0);
+    }
     title.join();
+    gpu::finish_cache_writes();
+    gpu::dlss5::started();
     return result;
 }

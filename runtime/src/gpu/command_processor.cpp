@@ -21,7 +21,9 @@
 #include "cafe/guest.h"
 #include "cafe/runtime.h"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -202,6 +204,7 @@ struct Retirement {
     uint64_t data;
 };
 std::mutex g_retire_mutex;
+uint64_t g_untimed = 0; // leave_untimed(): ticks so far (the command processor's thread)
 std::condition_variable g_retire_cv;
 std::deque<Retirement> g_retire_queue;
 
@@ -232,7 +235,14 @@ void retirement_main() {
         case Retirement::kTimestamp: retire(r.data); break;
         case Retirement::kWrite32: wr32(r.address, static_cast<uint32_t>(r.data)); break;
         case Retirement::kWrite64: wr64(r.address, r.data); break;
-        case Retirement::kWriteClock: wr64(r.address, clock()); break;
+        case Retirement::kWriteClock: {
+            // (Without the work left untimed before it; never back.)
+            static uint64_t last = 0;
+            const uint64_t now = clock();
+            if (r.data != 0) last = std::max(last, now - std::min(now, r.data));
+            wr64(r.address, r.data != 0 ? last : now);
+            break;
+        }
         case Retirement::kFrame: frame_ready(); break;
         }
     }
@@ -313,10 +323,30 @@ void advance_stream_out(uint32_t vertices) {
     }
 }
 
+uint32_t g_unseen = 0; // (between two kHleUnseen: 1 as in the intros, 2 as in the fight)
+std::atomic<uint32_t> g_unseen_through{0};
+
 void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t header_address, int depth) {
     const auto arg = [&](uint32_t i) { return rd32(payload + i * 4); };
+    if (g_unseen != 0) {
+        const bool fight = g_unseen == 2;
+        switch (opcode) { // (the title's operations on pictures: not now)
+        case pm4::kHleClearColor: case pm4::kHleClearDepthStencil: case pm4::kHleCopySurface: case pm4::kHleResolveColor:
+        case pm4::kHleExpandDepth: case pm4::kHleConvertDepth: case pm4::kHleCopyColorToScan:
+            return;
+        case pm4::kDrawIndexAuto: g_backend->draw_unseen(*g_regs, {Draw::kAuto, arg(0), 0, (*g_regs)[reg::VGT_DMA_NUM_INSTANCES], (arg(1) & (1u << 6)) != 0}, fight); return;
+        case pm4::kDrawIndex2: g_backend->draw_unseen(*g_regs, {Draw::kIndexBuffer, arg(3), arg(1), (*g_regs)[reg::VGT_DMA_NUM_INSTANCES], false}, fight); return;
+        case pm4::kDrawIndexImmd: g_backend->draw_unseen(*g_regs, {Draw::kImmediate, arg(0), payload + 8, (*g_regs)[reg::VGT_DMA_NUM_INSTANCES], false}, fight); return;
+        case pm4::kHleSwapBuffers: g_unseen = 0; break; // (never: its end was lost)
+        default: break;
+        }
+    }
     switch (opcode) {
     case pm4::kNop:
+        break;
+    case pm4::kHleUnseen:
+        g_unseen = arg(0);
+        if (g_unseen == 0) g_unseen_through = arg(1);
         break;
     case pm4::kContextControl:
         g_load_control = arg(0);
@@ -402,7 +432,7 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         switch (arg(2) >> 29) {
         case 1: retire_later({Retirement::kWrite32, g_backend->flush(), target, arg(3)}); break;
         case 2: retire_later({Retirement::kWrite64, g_backend->flush(), target, (uint64_t{arg(4)} << 32) | arg(3)}); break;
-        case 3: retire_later({Retirement::kWriteClock, g_backend->flush(), target, 0}); break;
+        case 3: retire_later({Retirement::kWriteClock, g_backend->flush(), target, g_untimed}); break;
         default: break;
         }
         break;
@@ -460,7 +490,7 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         if (g_log.enabled) {
             // The replays read the frame's guest memory again: the title
             // learns the frame is done (and may reuse its buffers) after them.
-            if (g_log.complete && g_backend->want_replays()) {
+            if (g_log.complete && g_backend->draws_extra_frames() && g_backend->want_replays()) {
                 for (uint32_t n = 1; n < g_backend->frames_per_frame(); ++n) replay_frame(n);
             }
             if (g_log.complete && g_backend->want_view_replay()) replay_frame(0);
@@ -472,6 +502,15 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         else g_log.complete = false;
         retire_later({Retirement::kFrame, g_backend->flush(), 0, 0});
         break;
+    case pm4::kHleFighterHeads: {
+        FighterHeads& heads = fighter_heads();
+        for (uint32_t i = 0; i < kFighterHeads; ++i) {
+            const auto f = [&](uint32_t k) { return std::bit_cast<float>(arg(5 * i + k)); };
+            heads.head[i] = {f(0), f(1), f(2), f(3), f(4)};
+        }
+        ++heads.count;
+        break;
+    }
     case pm4::kHleCopyColorToScan:
         g_log.op(LogEvent::kCopyToScan, CopyToScanArgs{*guest<gx2::ColorBuffer>(payload + 4), arg(0)});
         g_backend->copy_to_scan_buffer(*guest<gx2::ColorBuffer>(payload + 4), arg(0));
@@ -566,6 +605,18 @@ void retire(uint64_t timestamp) {
     os::wake(os::kWaitGpu);
 }
 
+// The submission being executed (0: none) and since when (steady clock, ns).
+std::atomic<uint64_t> g_executing{0};
+std::atomic<int64_t> g_executing_since{0};
+
+// Seconds after which a submission still being executed is worth a line in
+// the log (a slow disk, a driver's compiler, or the gpu thread hangs).
+constexpr double kSlowSubmission = 10;
+
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // Time the command processor waited for commands (its thread's).
 std::chrono::steady_clock::duration g_idle{};
 
@@ -587,6 +638,8 @@ void command_processor_main() {
             s = g_queue.front();
             g_queue.pop_front();
         }
+        g_executing_since.store(steady_ns());
+        g_executing.store(s.timestamp);
         {
             std::vector<std::pair<uint32_t, uint32_t>> written;
             {
@@ -597,6 +650,12 @@ void command_processor_main() {
         }
         execute(s.buffer, s.words, 0);
         retire_later({Retirement::kTimestamp, g_backend->flush(), 0, s.timestamp});
+        const double seconds = (steady_ns() - g_executing_since.load()) * 1e-9;
+        g_executing.store(0);
+        if (seconds >= kSlowSubmission) {
+            std::fprintf(stderr, "ttt2: gpu: submission %llu done after %.1f s\n",
+                         static_cast<unsigned long long>(s.timestamp), seconds);
+        }
     }
 }
 
@@ -642,17 +701,44 @@ uint64_t last_submitted_timestamp() {
     return g_submitted;
 }
 
+uint32_t unseen_through() { return g_unseen_through; }
+
 uint64_t retired_timestamp() {
     os::KernelLock lock(os::kernel_mutex());
     return g_retired;
 }
 
+AtWork gpu_thread_at_work() {
+    const uint64_t timestamp = g_executing.load();
+    return {timestamp, timestamp != 0 ? (steady_ns() - g_executing_since.load()) * 1e-9 : 0.0};
+}
+
+void report_slow_submission() {
+    static uint64_t reported = 0;
+    const AtWork at = gpu_thread_at_work();
+    if (at.timestamp == 0 || at.timestamp == reported || at.seconds < kSlowSubmission) return;
+    reported = at.timestamp;
+    std::fprintf(stderr, "ttt2: gpu: submission %llu has held the gpu thread for %.0f s: a slow disk or driver, or it hangs\n",
+                 static_cast<unsigned long long>(at.timestamp), at.seconds);
+}
+
 bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns) {
     os::KernelLock lock(os::kernel_mutex());
-    return os::wait_until_for(lock, os::kWaitGpu, timeout_ns, [&] { return g_retired >= timestamp; });
+    // A second at a time, so that only time in which the game runs counts: the
+    // clock may go on while the computer sleeps or Android holds the app still,
+    // and the GPU's side stood still as well.
+    constexpr uint64_t kSlice = 1'000'000'000;
+    for (uint64_t left = timeout_ns;;) {
+        const uint64_t slice = std::min(left, kSlice);
+        if (os::wait_until_for(lock, os::kWaitGpu, slice, [&] { return g_retired >= timestamp; })) return true;
+        left -= slice;
+        if (left == 0) return false;
+    }
 }
 
 uint64_t clock() { return cafe_ppc_timebase(); }
+
+void leave_untimed(double seconds) { g_untimed += static_cast<uint64_t>(static_cast<int64_t>(seconds * 62156250.0)); }
 
 namespace {
 std::atomic<uint32_t> g_cpu_read_targets{0};
@@ -678,9 +764,23 @@ bool gamepad_view() {
 
 namespace {
 std::atomic<float> g_picture_aspect{16.0f / 9.0f};
+std::atomic<bool> g_upscaling{false};
 }
 void set_picture_aspect(float aspect) { g_picture_aspect.store(aspect, std::memory_order_relaxed); }
 float picture_aspect() { return g_picture_aspect.load(std::memory_order_relaxed); }
+
+namespace {
+std::atomic<bool> g_heads_wanted{false};
+}
+void want_fighter_heads(bool on) { g_heads_wanted.store(on, std::memory_order_relaxed); }
+bool fighter_heads_wanted() { return g_heads_wanted.load(std::memory_order_relaxed); }
+FighterHeads& fighter_heads() {
+    static FighterHeads heads;
+    return heads;
+}
+
+void set_upscaling(bool on) { g_upscaling.store(on, std::memory_order_relaxed); }
+bool upscaling() { return g_upscaling.load(std::memory_order_relaxed); }
 
 void cpu_wrote(uint32_t address, uint32_t size) {
     if (size == 0) return;

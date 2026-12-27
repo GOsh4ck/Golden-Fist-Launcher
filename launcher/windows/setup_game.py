@@ -19,6 +19,7 @@ import urllib.request
 import zipfile
 
 from texts import tr
+import vulkan_check
 
 
 def digest(path):
@@ -42,6 +43,17 @@ class Paced:
         if self.shown is None or done >= total or time.monotonic() - self.shown >= .25:
             self.progress(min(done, total), total)
             self.shown = time.monotonic()
+
+
+def put(part, target):
+    """`part`, just written, in the place of `target` (files or folders). A virus scanner can still have it or the old
+    one open for a moment, and Windows then refuses (access denied): tried again for two seconds."""
+    for _ in range(20):
+        try:
+            return part.replace(target)
+        except PermissionError:
+            time.sleep(.1)
+    return part.replace(target)
 
 
 def download(asset, cache, progress=say_progress):
@@ -69,7 +81,7 @@ def download(asset, cache, progress=say_progress):
     if digest(part) != asset['sha256']:
         raise ValueError(tr('setup.download_damaged', 'The download of {file} is damaged: its checksum is not the '
                                                       'expected one. Try again.', file=name))
-    part.replace(cache)
+    put(part, cache)
     return cache
 
 
@@ -221,6 +233,96 @@ def ensure_tools(settings, run):
     return tools
 
 
+FSR4_FOLDER = 'fsr4'   # (in the data folder: where the game looks for AMD's FSR 4 files, as TTT2_FSR4_DIR says otherwise)
+
+
+def fsr4_folder(settings):
+    """Where the game looks for AMD's FSR 4 files: the data folder's fsr4 (%LOCALAPPDATA%\\TTT2Ultimate\\fsr4)."""
+    return Path(settings.values['data']) / FSR4_FOLDER
+
+
+def ensure_fsr4(settings, progress=say_progress):
+    """AMD's FSR 4 files in the data folder (fsr4_folder): its Vulkan loader and upscaler as AMD signed them, with
+    AMD's licence beside them, each pinned in the lock's fsr4 (the SDK's v2.4.0 tag on GitHub) and checked; never in
+    the project or a release. The game uses them when Settings > Display's Upscaling is FSR 4 and the graphics card
+    has it. Got when one is missing or not the pinned one; a download that fails is said and the setup goes on (the
+    game uses FSR 3 until an Update gets them). True when all of them are there."""
+    files = manifest(settings).get('fsr4') or {}
+    folder = fsr4_folder(settings)
+    missing = [(name, asset) for name, asset in files.items()
+               if not (folder / name).is_file() or digest(folder / name) != asset['sha256']]
+    if not missing: return True
+    print('@step tools ' + tr('setup.getting_fsr4', "Getting AMD's FSR 4 files"), flush=True)
+    try:
+        for name, asset in missing:
+            download(asset, folder / name, progress)
+    except ValueError as error:                 # (no internet, GitHub not answering, a damaged download)
+        print(tr('setup.fsr4_later', '{why} The game uses FSR 3 in place of FSR 4 until an Update gets it.',
+                 why=str(error)), flush=True)
+        return False
+    return True
+
+
+GLSLANG_SOURCE = 'third_party/shaderc/third_party/glslang'      # (dependencies.windows.lock.json)
+
+
+def dlss5_kit(settings):
+    """The tools Get Neural Rendering builds with (ttt2char/dlss5.py Kit): Set Up Game's compiler, CMake and Ninja, the Vulkan
+    headers and import library it prepared, and glslang, built from the source it has (the official glslang.exe needs
+    Microsoft's C++ runtime, which not every PC has). Where Set Up Game's libraries are missing, that is said."""
+    from ttt2char import dlss5
+    root, tools = settings.root, tools_folder(settings)
+    compiler = tools / manifest(settings)['compiler']['folder'] / 'bin'
+    cmake, ninja = tools / 'python/cmake/data/bin/cmake.exe', tools / 'python/bin/ninja.exe'
+    library, headers = root / 'third_party/windows/libvulkan-1.dll.a', root / 'third_party/Vulkan-Headers/include'
+    needed = (compiler / 'clang++.exe', cmake, ninja, library, headers / 'vulkan/vulkan.h',
+              root / GLSLANG_SOURCE / 'CMakeLists.txt')
+    if not all(path.is_file() for path in needed):
+        raise ValueError(tr('setup.dlss5_no_kit', 'Neural Rendering is built with the tools and libraries Set Up Game prepares, '
+                                                  'and they are not complete here. Use More > Build / Rebuild or Set Up '
+                                                  'Game first, then get Neural Rendering.'))
+    static = ['-static']
+
+    def glslang(work, builder):
+        build = Path(work) / 'glslang'
+        builder.cmake(kit, str(root / GLSLANG_SOURCE), str(build),
+                      ['-DENABLE_OPT=OFF', '-DGLSLANG_TESTS=OFF', '-DENABLE_GLSLANG_BINARIES=ON',
+                       '-DBUILD_SHARED_LIBS=OFF', '-DCMAKE_EXE_LINKER_FLAGS=-static',
+                       # (its scripts' Python: this one, as a player's PC may have no other)
+                       '-DPython3_EXECUTABLE=' + Path(sys.executable).as_posix()], 'glslang-standalone')
+        return next(str(p) for name in ('glslang.exe', 'glslangValidator.exe')
+                    for p in [build / 'StandAlone' / name] if p.is_file())
+    kit = dlss5.Kit(str(cmake), str(ninja), str(compiler / 'clang.exe'), str(compiler / 'clang++.exe'),
+                    configure=['-DVulkan_INCLUDE_DIR=' + str(headers), '-DVulkan_LIBRARY=' + str(library)],
+                    static=static, glslang=glslang)
+    return kit
+
+
+def get_dlss5(settings, dll=''):
+    """Settings > Display's Get Neural Rendering: see ttt2char/dlss5.py. Built in the project's local folder, whose path has only
+    letters the tools can read, into the data folder's dlss5. `dll`: the player's nvngx_dlssnr.dll; '' keeps the
+    network's files that are there (an update of the plugin)."""
+    from ttt2char import InputError, dlss5
+    validate_build_paths(settings)
+    if settings.values.get('data'): folder = Path(settings.values['data']) / 'dlss5'
+    else: folder = Path(dlss5.folder())
+    if os.environ.get('TTT2_DLSS5_DIR'): folder = Path(os.environ['TTT2_DLSS5_DIR'])
+
+    def progress(*words):
+        print('@' + ' '.join(str(word) for word in words).replace('\n', ' '), flush=True)
+    # (Its last step gets the graphics driver ready with the installed game, when these files built it: an older one
+    # would start instead.)
+    from backend import installed_by
+    from self_update import files_id
+    same = settings.installed() and installed_by(settings) == files_id(settings.root)
+    game = {'game': settings.game_command()[0], 'game_env': settings.environment()} if same else {}
+    try:
+        dlss5.get(dll or None, str(folder), str(settings.root / 'local/dlss5'), kit=dlss5_kit(settings),
+                  log=lambda text: print(text, flush=True), progress=progress, **game)
+    except InputError as error:                 # (worded for the player)
+        raise ValueError(str(error)) from error
+
+
 def verified_rpx(root, expected):
     for candidate in root.rglob('Tekken.rpx'):
         if digest(candidate) == expected: return candidate
@@ -245,10 +347,11 @@ def prepare_rpx(settings, run):
     else:
         workspace = settings.root / 'local/windows-setup'
         workspace.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='analysis-', dir=workspace) as temporary:
+        # (A file of it a virus scanner still reads as it is deleted stays: no reason to stop.)
+        with tempfile.TemporaryDirectory(prefix='analysis-', dir=workspace, ignore_cleanup_errors=True) as temporary:
             run([str(settings.build / 'wua_extract.exe'), 'extract-analysis', str(source), temporary], settings)
             selected = verified_rpx(Path(temporary), expected)
-            part = destination.with_suffix('.part'); shutil.copy2(selected, part); part.replace(destination)
+            part = destination.with_suffix('.part'); shutil.copy2(selected, part); put(part, destination)
     return destination
 
 
@@ -293,6 +396,38 @@ def _validate_plain_letters(settings):
                                                        'start setup again; or use Golden_Fist_Launcher-x86_64.exe, which '
                                                        'keeps its files in such a folder by itself. Current {what}: '
                                                        '{path}', what=what, letters=letters, path=path))
+
+
+AVX_REGISTERS = 1 << 2      # (XSTATE_MASK_AVX)
+HAS_AVX2 = 40               # (PF_AVX2_INSTRUCTIONS_AVAILABLE)
+KNOWS_AVX2 = 19041          # Windows 10 2004: an older one answers no whatever the processor has
+
+
+def processor_lacks(kernel=None, build=0):
+    """What Windows says this PC's processor lacks of x86-64-v3, which the game's code is compiled for: 'AVX' (also
+    when Windows does not keep its registers), 'AVX2', or '' (nothing it can tell). The launcher's program asks the
+    processor itself, for every feature (runtime/src/host/x86_features.h); this is for the tasks started without it,
+    and for the project ZIP before its launcher is built. `kernel`, `build`: kernel32 and Windows' build (tests)."""
+    if kernel is None:
+        if os.name != 'nt': return ''
+        import ctypes
+        kernel, build = ctypes.WinDLL('kernel32'), sys.getwindowsversion().build
+        kernel.GetEnabledXStateFeatures.restype = ctypes.c_uint64
+    if not kernel.GetEnabledXStateFeatures() & AVX_REGISTERS: return 'AVX'
+    if build >= KNOWS_AVX2 and not kernel.IsProcessorFeaturePresent(HAS_AVX2): return 'AVX2'
+    return ''
+
+
+def validate_processor():
+    """Before anything is downloaded or built: a processor the game is not built for is named, as the launcher does
+    (launcher/model/preflight.cpp processor_refusal). The game built there only stops with an illegal instruction."""
+    lacks = processor_lacks()
+    if not lacks: return
+    raise ValueError('%s. %s' % (
+        tr('common.title_detail', '{title}: {detail}', title=tr('preflight.processor', 'Processor'),
+           detail=tr('preflight.processor_lacks', 'Lacks {features}: the game program needs an x86-64-v3 processor '
+                                                  '(Intel Haswell, AMD Excavator or newer)', features=lacks)),
+        tr('preflight.processor_hidden', 'If this PC has one, a virtual machine or a setting hides what it can do.')))
 
 
 def validate_build_paths(settings):
@@ -347,9 +482,12 @@ def upgrade(settings, run):
 
 def build_game(settings, run):
     """Everything up to the built game: the tools, the libraries, the code from the player's RPX."""
+    validate_processor()
     validate_setup_paths(settings)
+    if os.name == 'nt': vulkan_check.check()
     print('@step tools ' + tr('setup.tools_ready', 'Getting the missing Windows tools ready'), flush=True)
     tools = ensure_tools(settings, run)
+    ensure_fsr4(settings)
     print('@step dependencies ' + tr('setup.libraries', 'Preparing graphics libraries'), flush=True)
     run(powershell(settings.root / 'tools/setup_windows_runtime.ps1', '-ToolsRoot', tools), settings)
     print('@step tools ' + tr('setup.building_tools', 'Building game preparation tools'), flush=True)

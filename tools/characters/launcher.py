@@ -10,7 +10,9 @@
 status: what is there, quickly (nothing is started): this Python and whether it has numpy and Pillow (the import
 needs them; this does not) and whether the launcher can get them for it ("packages": their folder, the bytes to
 download, or the "error" why not: get_python_packages.py), the tools running Tekken 7 or Tekken 8 hidden needs (each
-game's helper: "helper" Tekken 7's, "tekken8_helper" Tekken 8's) and the C compiler a Tekken 8 import builds two small
+game's helper: "helper" Tekken 7's, "tekken8_helper" Tekken 8's; "gamescope" and "pactl": the player's own, else what
+stands in for them, null for neither; "xwayland_missing": the system lacks what the launcher's gamescope needs of it:
+hidden.py) and the C compiler a Tekken 8 import builds two small
 parts with ("cc"; "prebuilt" when the launcher names them built: native.py), Steam (its
 folder, and "flatpak" or "snap" for a sandboxed one), Tekken 7 (found through Steam as the importer finds it, or why it
 is not usable; "readable": its files are there, which what the packs share needs even when it cannot run), Tekken 8
@@ -107,7 +109,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from ttt2char import fighterfile, native, pack, python_packages, signals, source   # noqa: E402  (no numpy needed)
+from ttt2char import fighterfile, hidden, native, pack, python_packages, signals, source   # noqa: E402  (no numpy needed)
 from ttt2char.characters import CHARACTERS, definition, game_of, tekken8_parts  # noqa: E402
 from ttt2char.tekken7 import autodump                          # noqa: E402
 from ttt2char.tekken7 import subtitles as subtitles7            # noqa: E402
@@ -357,8 +359,8 @@ def status(game=None, movesets=None, movesets8=None, tekken3_path=None, look3ds_
     found8['build_known'] = build_known if found8['found'] else None       # (None: no fighter needs a moveset saved)
     out = {'python': {'version': platform.python_version(), 'numpy': importable('numpy'),
                       'pillow': importable('PIL.Image'), 'packages': python_packages.status()},
-           'tools': {'gamescope': shutil.which('gamescope'), 'pactl': shutil.which('pactl'), 'helper': helper,
-                     'tekken8_helper': helper8, 'cc': cc},
+           'tools': {'gamescope': hidden.gamescope(), 'xwayland_missing': hidden.xwayland_missing(),
+                     'pactl': (hidden.pactl() or [None])[-1], 'helper': helper, 'tekken8_helper': helper8, 'cc': cc},
            'steam': steam(),
            'tekken7': found7,
            'tekken8': found8,

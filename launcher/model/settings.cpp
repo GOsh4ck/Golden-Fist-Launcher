@@ -1,6 +1,8 @@
 #include "settings.h"
 
+#include "builders.h"
 #include "host/game_settings.h"
+#include "utf8_path.h"
 
 #include <algorithm>
 #include <iterator>
@@ -321,6 +323,7 @@ void DisplayController::load() {
     log_ = loaded.log;
     if (!loaded.error.empty()) log_.push_back("display: " + loaded.error);
     settings_ = loaded.settings;
+    moved_.reset();
     note_ = loaded.error.empty() ? std::string()
                                  : tr("settings.display_unreadable", "display.ini cannot be read ({why}): the game "
                                                                      "uses its defaults. Changing a setting here "
@@ -333,6 +336,10 @@ bool DisplayController::change(const display::Settings& wanted) {
     if (wanted == settings_) return true;
     std::string error;
     if (save_display(file_, wanted, &error)) {
+        // (Said once, after the change that moved it.)
+        moved_.reset();
+        if (wanted.upscale_to != settings_.upscale_to && wanted.resolution != settings_.resolution)
+            moved_ = wanted.upscale_to;
         settings_ = wanted;
         error_.clear();
         note_.clear(); // (the file is what is shown now)
@@ -347,31 +354,60 @@ bool DisplayController::set(std::string_view id, int value) {
     display::Settings wanted = settings_;
     if (id == "fullscreen")
         wanted.fullscreen = value != 0;
-    else if (id == "interpolation")
-        wanted.interpolation = value != 0;
     else if (id == "input-delay")
         wanted.input_delay = value != 0;
     else if (id == "async-shaders")
         wanted.async_shaders = value != 0;
     else if (id == "precompile-shaders")
         wanted.precompile_shaders = value != 0;
+    else if (id == "deep-snow")
+        wanted.deep_snow = value != 0;
+    else if (id == "dlss5")
+        wanted.dlss5 = value != 0;
     else if (id == "resolution" && value >= 0 && static_cast<size_t>(value) < std::size(display::kResolutions)) {
         wanted.resolution = display::kResolutions[value];
+        wanted.upscale_to = target_for(wanted.resolution, wanted.upscale_to);
     } else if (id == "picture" && value >= 0 && static_cast<size_t>(value) < std::size(display::kPictures)) {
         wanted.picture = display::kPictures[value];
+    } else if (id == "frame-rate" && value >= 0 && static_cast<size_t>(value) < std::size(display::kFrameRates)) {
+        wanted.frame_rate = display::kFrameRates[value];
+    } else if (id == "extra-frames" && value >= 0 && static_cast<size_t>(value) < std::size(display::kExtraFrames)) {
+        wanted.extra_frames = display::kExtraFrames[value];
     } else if (id == "fighter-detail" && value >= 0 &&
                static_cast<size_t>(value) < std::size(display::kFighterDetails)) {
         wanted.fighter_detail = display::kFighterDetails[value];
+    } else if (id == "ray-tracing" && value >= 0 && static_cast<size_t>(value) < std::size(display::kRayTracings)) {
+        wanted.ray_tracing = display::kRayTracings[value];
     } else {
         return false;
     }
     return change(wanted);
 }
 
+bool DisplayController::set_upscaler(display::Upscaler upscaler) {
+    display::Settings wanted = settings_;
+    wanted.upscaler = upscaler;
+    return change(wanted);
+}
+
+bool DisplayController::set_upscale_to(display::Resolution target) {
+    display::Settings wanted = settings_;
+    wanted.upscale_to = target;
+    return change(wanted);
+}
+
+bool DisplayController::set_sharpness(uint32_t percent) {
+    display::Settings wanted = settings_;
+    wanted.sharpness = percent;
+    return change(wanted);
+}
+
 bool DisplayController::performance() {
+    // (With upscaling on, its target is still made from the 1280 x 720 drawn: every target is at least that.)
     display::Settings wanted = settings_;
     wanted.resolution = display::Resolution::k720;
-    wanted.interpolation = false;
+    wanted.upscale_to = target_for(wanted.resolution, wanted.upscale_to);
+    wanted.frame_rate = 60;
     return change(wanted);
 }
 
@@ -383,11 +419,28 @@ display::Settings DisplayController::read() const { return display::load(file_).
 
 std::string display_summary(const display::Settings& s) {
     return std::string("display.ini: fullscreen ") + (s.fullscreen ? "yes" : "no") + ", resolution " +
-           std::string(display::name_of(s.resolution)) + ", interpolation " + (s.interpolation ? "yes" : "no") +
+           std::string(display::name_of(s.resolution)) + ", frame rate " + std::to_string(s.frame_rate) +
            ", input delay " + (s.input_delay ? "yes" : "no") + ", shaders in the background " +
            (s.async_shaders ? "yes" : "no") + ", shaders prepared " + (s.precompile_shaders ? "yes" : "no") +
            ", picture " + std::string(display::name_of(s.picture)) + ", fighters' detail " +
-           std::string(display::name_of(s.fighter_detail));
+           std::string(display::name_of(s.fighter_detail)) + ", deep snow " + (s.deep_snow ? "yes" : "no") +
+           ", upscaler " + std::string(display::name_of(s.upscaler)) + ", upscale to " +
+           std::string(display::name_of(s.upscale_to)) + ", sharpness " + std::to_string(s.sharpness) +
+           ", extra frames " + std::string(display::name_of(s.extra_frames)) + ", Neural Rendering " + (s.dlss5 ? "on" : "off") +
+           ", ray tracing " + std::string(display::name_of(s.ray_tracing));
+}
+
+std::string upscale_to_why(const display::Settings& s) {
+    return s.upscaler == display::Upscaler::kOff ? tr("settings.upscaling_off", "Upscaling is off.") : std::string();
+}
+
+std::string sharpness_why(const display::Settings& s) {
+    if (std::string why = upscale_to_why(s); !why.empty()) return why;
+    return display::is_fsr(s.upscaler) ? std::string() : tr("settings.sharpness_fsr_only", "Only FSR has this setting.");
+}
+
+std::string extra_frames_why(const display::Settings& s) {
+    return s.frame_rate > 60 ? std::string() : tr("settings.no_extra_frames", "At 60 fps there are no extra frames.");
 }
 
 // ---------------------------------------------------------------- keyboard.ini
@@ -628,6 +681,256 @@ std::vector<std::vector<NameKey>> name_keys(bool shifted) {
 
 } // namespace
 
+bool dlss5_broken(const Facts& facts) {
+    return facts.dlss5_check.state == Dlss5Check::State::kKnown && facts.dlss5_check.folder == "broken";
+}
+
+namespace {
+
+// With DLSS 5 on and extra frames drawn, the game stays at 60 (the network's picture cannot be drawn between).
+std::string dlss5_drawn_note(const display::Settings& s) {
+    if (!s.dlss5 || s.frame_rate <= 60 || s.extra_frames != display::ExtraFrames::kDrawn) return {};
+    return tr("settings.dlss5_drawn", "With Neural Rendering on, the game stays at 60 fps while Extra frames is Drawn: choose "
+                                      "Generated for {rate} fps.",
+              {{"rate", std::to_string(s.frame_rate)}});
+}
+
+// Why this PC cannot run DLSS 5, from what the game says of it.
+std::string dlss5_cannot(const Caps& caps, const Dlss5Check& c) {
+    const std::string gpu = c.gpu.empty() ? tr("settings.dlss5_other_gpu", "another graphics card") : c.gpu;
+    if (c.reason == "vendor" || c.reason == "architecture")
+        return tr("settings.dlss5_no_gpu", "Neural Rendering is not supported on this PC: it needs an RDNA 4 card (AMD Radeon RX 9000 series), and this "
+                                           "PC has {gpu}.",
+                  {{"gpu", gpu}});
+    if (c.reason == "driver" && caps.windows)
+        return tr("settings.dlss5_driver_windows", "The graphics driver is too old for Neural Rendering: it needs AMD Software "
+                                                   "{need} or newer, and this PC has {driver}.",
+                  {{"need", c.need}, {"driver", c.driver}});
+    if (c.reason == "driver")
+        return tr("settings.dlss5_driver_linux", "The graphics driver is too old for Neural Rendering: it needs Mesa {need} or "
+                                                 "newer, and this PC has {driver}.",
+                  {{"need", c.need}, {"driver", c.driver}});
+    if (c.reason == "system")
+        return tr("dlss5.only_x86_64", "Neural Rendering needs an RDNA 4 card (AMD Radeon RX 9000 series) in an x86-64 PC with Linux or Windows.");
+    return tr("settings.dlss5_feature", "The graphics driver lacks something Neural Rendering needs: {what}", {{"what", c.text}});
+}
+
+// Remove Neural Rendering and Remove FSR 4: there as long as any of their files are, whatever state those are in and
+// whether or not this PC can use them; greyed while the game or a task runs.
+SettingRow remove_made_row(const Facts& facts, Made what) {
+    const bool fsr4 = what == Made::kFsr4;
+    const std::string label = fsr4 ? tr("settings.remove_fsr4", "Remove FSR 4")
+                                   : tr("settings.remove_dlss5", "Remove Neural Rendering");
+    SettingRow row = setting(
+        fsr4 ? "remove-fsr4" : "remove-dlss5", ActionKind::kButton, label,
+        fsr4 ? tr("settings.remove_fsr4_about", "Deletes the files Get FSR 4 made and downloaded, to free their space. It "
+                                                "asks first.")
+             : tr("settings.remove_dlss5_about", "Turns Neural Rendering off and deletes the files Get Neural Rendering made "
+                                                 "and downloaded, to free their space. It asks first."),
+        false);
+    row.control.label = label;
+    const fs::path& folder = fsr4 ? facts.fsr4.folder : facts.dlss5.folder;
+    row.control.describe.path = path_utf8(folder);
+    const std::string where = tr("settings.remove_where", "The files are in {folder}.", {{"folder", shown_path(folder)}});
+    row.notes.push_back(text_line(where, Tone::kDim, true));
+    row.control.describe.more.push_back(where);
+    const std::string why =
+        facts.game_running ? tr("settings.remove_game_runs", "The game is running: quit it first.")
+        : facts.task       ? tr("settings.remove_task_runs", "Another task is running: wait for it to end.")
+                           : std::string();
+    if (!why.empty()) {
+        row.control.enabled = false;
+        row.control.why = why;
+        row.control.describe.why = why;
+    }
+    return row;
+}
+
+// Ray tracing (display.ini's ray_tracing): Off, Low or High, greyed with the reason where the installed game says this
+// PC's card cannot (--dlss5-check says both; on a phone the app's GPU check: gpu_report_answer). Off unless the player
+// turns it on; on, it can always be changed. (A game that gives no answer: a choice all the same, for the game itself
+// then keeps its own light where the card cannot.) A phone's row is an experiment, and says how slow it is before it is
+// turned on.
+SettingRow ray_tracing_row(const Facts& facts, const display::Settings& s) {
+    const Dlss5Check& c = facts.dlss5_check;
+    using State = Dlss5Check::State;
+    const bool on = s.ray_tracing != display::RayTracing::kOff;
+    SettingRow row = setting("ray-tracing", ActionKind::kChoice, tr("settings.ray_tracing", "Ray tracing"),
+                             tr("settings.ray_tracing_about",
+                                "Lights the fights with rays from the lamps, fires and sky each stage shows, in place of the "
+                                "game's own light: real shadows, and colours that reach the fighters. High also traces the "
+                                "light of more lamps and the shade where things meet; Low is a little faster."),
+                             false);
+    row.control.choices = {tr("settings.off", "Off"), tr("settings.ray_tracing_low", "Low"), tr("settings.ray_tracing_high", "High")};
+    row.control.chosen = static_cast<int>(s.ray_tracing);
+    row.control.describe.state = row.control.choices[static_cast<size_t>(row.control.chosen)];
+    const auto note = [&row](const std::string& text, Tone tone) {
+        row.notes.push_back(text_line(text, tone, true));
+        row.control.describe.more.push_back(text);
+    };
+    std::string why;
+    if (c.state == State::kNotAsked || (c.state == State::kKnown && c.rays < 0))
+        why = tr("settings.ray_tracing_older_game", "Ray tracing needs this launcher's version of the game: update the game first.");
+    else if (c.state == State::kAsking)
+        why = facts.caps.phone ? tr("settings.ray_tracing_checking_phone", "Checking whether this phone can run it…")
+                               : tr("settings.dlss5_checking", "Checking whether this PC can run it…");
+    else if (c.state == State::kKnown && c.rays == 0 && facts.caps.phone)
+        why = tr("settings.ray_tracing_cannot_phone",
+                 "Ray tracing does not work on this phone: {gpu} or its driver lacks {what}.",
+                 {{"gpu", c.gpu.empty() ? tr("settings.ray_tracing_this_gpu_phone", "the graphics chip") : c.gpu},
+                  {"what", c.rays_lack}});
+    else if (c.state == State::kKnown && c.rays == 0)
+        why = tr("settings.ray_tracing_cannot", "Ray tracing does not work on this PC: {gpu} or its driver lacks {what}.",
+                 {{"gpu", c.gpu.empty() ? tr("settings.ray_tracing_this_gpu", "the graphics card") : c.gpu}, {"what", c.rays_lack}});
+    if (!why.empty() && !on) {
+        row.control.enabled = false;
+        row.control.why = why;
+        row.control.describe.why = why;
+    } else if (!why.empty()) {
+        note(why, Tone::kWarning);
+    }
+    if (facts.caps.windows || facts.caps.phone) row.mark = tr("settings.experimental", "Experimental");
+    if (facts.caps.phone) {
+        // (Its cost first, wherever it can be turned on; what was measured on phones belongs at that text's end.)
+        if (row.control.enabled)
+            note(tr("settings.ray_tracing_cost_phone",
+                    "Very hard work even for the fastest phones: expect far fewer frames a second (about 12 on a Snapdragon "
+                    "8 Gen 3), a hot phone and a battery that empties quickly. Try Low first, and lower the Resolution."),
+                 Tone::kWarning);
+        note(tr("settings.ray_tracing_tested_phone",
+                "Made on a Linux PC with a Radeon RX 9060 XT; on phones it is an experiment. If something looks wrong, "
+                "turn it off."),
+             Tone::kDim);
+        return row;
+    }
+    note(tr("settings.ray_tracing_tested", "Made and tested on Linux with a Radeon RX 9060 XT. Other graphics cards and Windows "
+                                           "are untested: if something looks wrong, turn it off."),
+         facts.caps.windows ? Tone::kWarning : Tone::kDim);
+    if (on)
+        note(s.upscaler == display::Upscaler::kOff
+                 ? tr("settings.ray_tracing_cost_native", "Hard work for the graphics card, and much more so without Upscaling: turn "
+                                                          "Upscaling on if the game slows down.")
+                 : tr("settings.ray_tracing_cost", "Hard work for the graphics card: with FSR 3, a Radeon RX 9060 XT holds 60 fps at "
+                                                   "2560 × 1440 on Linux."),
+             s.upscaler == display::Upscaler::kOff ? Tone::kWarning : Tone::kDim);
+    return row;
+}
+
+// DLSS 5 (display.ini's dlss5), greyed with its reason where the installed game says this PC cannot run it; under it,
+// where it can, Get Neural Rendering, and Remove Neural Rendering while its files are there. Off unless the player
+// turns it on. Windows: experimental, which both rows say under their names.
+void dlss5_rows(std::vector<SettingRow>& rows, const Facts& facts, const display::Settings& s) {
+    const Dlss5Files& f = facts.dlss5;
+    const Dlss5Check& c = facts.dlss5_check;
+    using State = Dlss5Check::State;
+    // (The marker file of a game that runs is only its start.)
+    const bool stopped = f.stopped && !facts.game_running;
+    const bool broken = dlss5_broken(facts), ready = f.ready && !broken;
+    const bool cannot = c.state == State::kKnown && !c.ok;
+    const bool on = s.dlss5 && !stopped;
+    SettingRow row = setting("dlss5", ActionKind::kSwitch, "Neural Rendering (DLSS 5)",
+                             tr("settings.dlss5_about",
+                                "Reworks the picture of the fight with the network of NVIDIA's DLSS 5, for more natural light "
+                                "and depth. Here it runs on RDNA 4 cards only (AMD Radeon RX 9000 series). Off unless you turn it on."),
+                             on);
+    const auto note = [&row](const std::string& text, Tone tone) {
+        row.notes.push_back(text_line(text, tone, true));
+        row.control.describe.more.push_back(text);
+    };
+    std::string why;
+    if (cannot)
+        why = dlss5_cannot(facts.caps, c);
+    else if (c.state == State::kNotAsked)
+        why = tr("settings.dlss5_older_game", "Neural Rendering needs this launcher's version of the game: update the game first.");
+    else if (c.state == State::kAsking)
+        why = tr("settings.dlss5_checking", "Checking whether this PC can run it…");
+    else if (!ready)
+        why = tr("settings.dlss5_get_first", "Its files are not on this PC yet: Get Neural Rendering, below, makes them.");
+    // (On, it can always be turned off, whatever the PC says by now.)
+    if (!why.empty() && !on) {
+        row.control.enabled = false;
+        row.control.why = why;
+        row.control.describe.why = why;
+    } else if (!why.empty()) {
+        note(why, Tone::kWarning);
+    }
+    if (stopped)
+        note(tr("settings.dlss5_stopped", "Neural Rendering was turned off because the game stopped while starting it. Turn it on to "
+                                          "try again; if the game stops again, leave it off."),
+             Tone::kWarning);
+    const std::string experimental =
+        facts.caps.windows ? tr("settings.dlss5_experimental", "Experimental on Windows: it was made and tested on "
+                                                               "Linux, and may not work.")
+                           : std::string();
+    const std::string mark = facts.caps.windows ? tr("settings.experimental", "Experimental") : std::string();
+    row.mark = mark;
+    if (!experimental.empty()) note(experimental, Tone::kWarning);
+    note(facts.caps.windows
+             ? tr("settings.dlss5_needs_windows",
+                  "Needs an RDNA 4 card (AMD Radeon RX 9000 series) with AMD Software 25.10.2 or newer, and your own nvngx_dlssnr.dll, version "
+                  "310.9.16 or 310.8.0, from a game with DLSS 5.")
+             : tr("settings.dlss5_needs_linux",
+                  "Needs an RDNA 4 card (AMD Radeon RX 9000 series) with Mesa 26.2 or newer, and your own nvngx_dlssnr.dll, version 310.9.16 or "
+                  "310.8.0, from a game with DLSS 5."),
+         Tone::kDim);
+    note(tr("settings.dlss5_origin", "It runs through DLSSNR-AMD, a community project: neither AMD nor NVIDIA makes or "
+                                     "supports it. NVIDIA licenses its file for use with its own graphics cards."),
+         Tone::kDim);
+    if (on) {
+        note(tr("settings.dlss5_cost", "Hard work for the graphics card: a Radeon RX 9060 XT just holds 60 fps at 2560 × "
+                                       "1440 on Linux."),
+             Tone::kDim);
+        if (const std::string stays = dlss5_drawn_note(s); !stays.empty()) {
+            note(stays, Tone::kWarning);
+        } else {
+            note(tr("settings.dlss5_frames", "With it, the game draws 60 pictures a second. For more, Extra frames must be "
+                                             "Generated, not Drawn."),
+                 Tone::kDim);
+        }
+    }
+    rows.push_back(row);
+    const auto remove = [&] {
+        if (f.there) rows.push_back(remove_made_row(facts, Made::kDlss5));
+    };
+    if (cannot || c.state == State::kNotAsked || c.state == State::kAsking) return remove();
+
+    const std::string label = !ready       ? tr("settings.get_dlss5", "Get Neural Rendering")
+                              : !f.current ? tr("settings.update_dlss5", "Update Neural Rendering")
+                                           : tr("settings.get_dlss5_again", "Get Neural Rendering Again");
+    const bool update = ready && !f.current;
+    SettingRow get =
+        setting("get-dlss5", ActionKind::kButton, label,
+                update ? tr("settings.update_dlss5_about",
+                            "Builds the plugin again for this version of the game. The network's files stay: your "
+                            "nvngx_dlssnr.dll is not needed.")
+                       : tr("settings.get_dlss5_about",
+                            "First you choose your nvngx_dlssnr.dll. Then the launcher downloads the source of DLSSNR-AMD, "
+                            "checks it, builds it on this PC and makes the network's files from your DLL, which stays as "
+                            "it is. It takes a few minutes and about 300 MB."),
+                false);
+    get.control.label = label;
+    get.control.describe.path = path_utf8(f.folder);
+    const std::string have =
+        broken ? tr("settings.dlss5_broken", "Neural Rendering's files in {folder} are damaged: get them again.",
+                    {{"folder", shown_path(f.folder)}})
+        : !f.ready   ? tr("settings.dlss5_missing", "Neural Rendering's files are not on this PC yet.")
+        : !f.current ? tr("settings.dlss5_outdated", "The plugin in {folder} is older than this launcher: until it is "
+                                                     "updated, the game may run without Neural Rendering.",
+                          {{"folder", shown_path(f.folder)}})
+                     : tr("settings.dlss5_ready", "Neural Rendering's files are in {folder}.", {{"folder", shown_path(f.folder)}});
+    get.notes.push_back(text_line(have, broken || update ? Tone::kWarning : Tone::kDim, true));
+    get.control.describe.more.push_back(have);
+    if (!experimental.empty()) {
+        get.mark = mark;
+        get.notes.push_back(text_line(experimental, Tone::kWarning, true));
+        get.control.describe.more.push_back(experimental);
+    }
+    rows.push_back(get);
+    remove();
+}
+
+} // namespace
+
 SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
     SettingsView v;
     const bool installed = facts.install.state == InstallState::kInstalled;
@@ -735,7 +1038,8 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
                                       tr("settings.graphics_about",
                                          "Low: 960 × 540 at 60 fps, for the slowest phones. Medium: 1280 × 720 at 60 "
                                          "fps. High: the screen's size, up to 1920 × 1080, with 120 fps. Each draws "
-                                         "added fighters reduced. The first start chooses one for this phone's GPU."),
+                                         "added fighters reduced; Low and Medium leave the deep snow off. The first "
+                                         "start chooses one for this phone's GPU."),
                                       false);
         graphics.control.choices = {tr("settings.graphics_low", "Low"), tr("settings.graphics_medium", "Medium"),
                                     tr("settings.graphics_high", "High")};
@@ -743,7 +1047,7 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
             graphics.control.chosen = static_cast<int>(*tier);
             graphics.control.describe.state = graphics.control.choices[static_cast<size_t>(*tier)];
         } else {
-            graphics.control.chosen = -1; // (the resolution or 120 fps changed on its own)
+            graphics.control.chosen = -1; // (the resolution or the frame rate changed on its own)
             graphics.control.label = tr("settings.graphics_own", "Your own");
             graphics.control.describe.state = graphics.control.label;
         }
@@ -761,11 +1065,140 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
         if (resolution.control.chosen < static_cast<int>(resolution.control.choices.size())) {
             resolution.control.describe.state = resolution.control.choices[resolution.control.chosen];
         }
-        if (const std::string note = automatic_note(in.monitors); !note.empty()) {
-            resolution.notes.push_back(text_line(note, Tone::kDim, true));
-            resolution.control.describe.more.push_back(note);
-        }
+        const bool upscaling = s.upscaler != display::Upscaler::kOff;
+        const auto row_note = [](SettingRow& row, const std::string& note) {
+            if (note.empty()) return;
+            row.notes.push_back(text_line(note, Tone::kDim, true));
+            row.control.describe.more.push_back(note);
+        };
+        // (Upscale to moved up with the change just made: said where the focus is, and on its own row.)
+        const std::string moved =
+            upscaling && d.moved()
+                ? tr("settings.upscale_moved", "Upscale to moved up to {size}: it is never below Resolution.",
+                     {{"size", resolution_label(*d.moved())}})
+                : std::string();
+        row_note(resolution, upscaling ? upscaled_automatic_note(s, in.monitors) : automatic_note(in.monitors));
+        row_note(resolution, moved);
         v.display.push_back(resolution);
+        // Upscaling (display.ini's upscaler): the game draws at Resolution and AMD's FSR makes the picture at Upscale
+        // to's size. FSR 4 where Caps::fsr4 offers it (else the game uses FSR 3: it says why in its log). Handhelds
+        // and phones: Snapdragon GSR 1 (Caps::gsr1), with words of its own.
+        const bool gsr = facts.caps.gsr1;
+        SettingRow upscaler = setting("upscaler", ActionKind::kChoice, tr("settings.upscaler", "Upscaling"),
+                                      gsr ? tr("settings.upscaler_about_gsr1",
+                                               "The game draws at Resolution's size, and the upscaler makes the picture "
+                                               "at Upscale to's size, with the HUD and menus drawn at that size: "
+                                               "sharper than Resolution alone, for little of the graphics chip's time.")
+                                          : tr("settings.upscaler_about",
+                                         "AMD FidelityFX Super Resolution (FSR): the game draws at Resolution's size "
+                                         "and FSR makes a sharp picture of it at Upscale to's size. For a slower "
+                                         "graphics card, or a large screen."),
+                                      false);
+        const std::vector<display::Upscaler> upscalers = upscaler_choices(facts.caps.upscalers(), s.upscaler);
+        for (const display::Upscaler u : upscalers) upscaler.control.choices.push_back(upscaler_label(u));
+        upscaler.control.chosen =
+            static_cast<int>(std::find(upscalers.begin(), upscalers.end(), s.upscaler) - upscalers.begin());
+        upscaler.control.describe.state = upscaler_label(s.upscaler);
+        row_note(upscaler, facts.caps.fsr4_get
+                               ? tr("settings.upscaler_fsr4_linux",
+                                    "FSR 3 works on any graphics card. FSR 4 needs an AMD Radeon RX 9000 or 7000 (RX "
+                                    "6000 too) and AMD's own files, which run here through ffx-vk-linux, a library "
+                                    "from outside this project: with FSR 4 chosen, Get FSR 4 downloads both and builds "
+                                    "the library on this PC. On other cards the game uses FSR 3.")
+                           : facts.caps.fsr4
+                               ? tr("settings.upscaler_fsr4",
+                                    "FSR 3 works on any graphics card. FSR 4 needs an AMD Radeon RX 9000 or 7000 (RX "
+                                    "6000 too) and AMD's own files, which Set Up Game and Update download; on other "
+                                    "cards the game uses FSR 3.")
+                           : gsr && !facts.caps.fsr3
+                               ? tr("settings.upscaler_gsr1_only",
+                                    "Snapdragon GSR 1 (Qualcomm's Game Super Resolution) works on any phone's graphics "
+                                    "chip, not only on Snapdragon's.")
+                           : gsr
+                               ? tr("settings.upscaler_gsr1_fsr3",
+                                    "Snapdragon GSR 1 (Qualcomm's Game Super Resolution) is quick and works on any "
+                                    "graphics chip. FSR 3 makes smoother edges but takes far longer: on a handheld, "
+                                    "drawing at the full size can be faster. FSR 4 is offered on Windows and x86-64 "
+                                    "Linux.")
+                               : tr("settings.upscaler_fsr3_only",
+                                    "FSR 3 works on any graphics card. FSR 4 (AMD Radeon RX 9000, 7000 and 6000) is "
+                                    "offered on Windows and x86-64 Linux: here the game uses FSR 3."));
+        v.display.push_back(upscaler);
+        // Linux x86-64 with FSR 4 chosen: Get FSR 4, its own row under Upscaling (AMD's files and ffx-vk-linux, built
+        // here; again to update them to this launcher's pins, or to make them anew). A row, as Windows' Performance:
+        // keys and a pad reach it as every row (Left and Right on Upscaling change Upscaling).
+        if (facts.caps.fsr4_get && s.upscaler == display::Upscaler::kFsr4) {
+            const Fsr4Files& f = facts.fsr4;
+            const std::string label = !f.ready     ? tr("settings.get_fsr4", "Get FSR 4")
+                                      : !f.current ? tr("settings.update_fsr4", "Update FSR 4")
+                                                   : tr("settings.get_fsr4_again", "Get FSR 4 Again");
+            SettingRow get = setting("get-fsr4", ActionKind::kButton, label,
+                                     tr("settings.get_fsr4_about",
+                                        "Downloads AMD's FSR 4 files and ffx-vk-linux, checks each file against the "
+                                        "launcher's list, and builds the library with this PC's compiler and CMake "
+                                        "(the task says what to install first when something is missing)."),
+                                     false);
+            get.control.label = label;
+            get.control.describe.path = path_utf8(f.folder);
+            row_note(get, !f.ready     ? tr("settings.fsr4_missing", "FSR 4's files are not on this PC yet: until Get "
+                                                                     "FSR 4 puts them there, the game uses FSR 3.")
+                          : !f.current ? tr("settings.fsr4_outdated", "This launcher builds a newer FSR 4 than the one "
+                                                                      "in {folder}: Update FSR 4 makes it.",
+                                            {{"folder", shown_path(f.folder)}})
+                                       : tr("settings.fsr4_ready", "FSR 4's files are in {folder}.",
+                                            {{"folder", shown_path(f.folder)}}));
+            v.display.push_back(get);
+        }
+        // (Its files, whatever Upscaling is on now.)
+        if (facts.caps.fsr4_get && facts.fsr4.there) v.display.push_back(remove_made_row(facts, Made::kFsr4));
+        // Upscale to (display.ini's upscale_to): only targets at least Resolution's size; greyed while it is off.
+        SettingRow target = setting("upscale-to", ActionKind::kChoice, tr("settings.upscale_to", "Upscale to"),
+                                    gsr && !facts.caps.fsr3
+                                        ? tr("settings.upscale_to_about_phone",
+                                             "The size of the picture you see, the HUD and menus with it. Automatic: "
+                                             "the screen's size, up to 1920 × 1080, and Resolution's Automatic then "
+                                             "draws at half of it (960 × 540 for 1920 × 1080).")
+                                    : gsr
+                                        ? tr("settings.upscale_to_about_gsr1",
+                                             "The size of the picture you see, the HUD and menus with it, and the "
+                                             "window's. Automatic: the display's size, and Resolution's Automatic then "
+                                             "draws at half of it (960 × 540 for 1920 × 1080).")
+                                        : tr("settings.upscale_to_about",
+                                       "The size FSR makes the picture at, and the window's. Automatic: the "
+                                       "display's size, and Resolution's Automatic then draws at half of it (960 × "
+                                       "540 for 1920 × 1080)."),
+                                    false);
+        const std::vector<display::Resolution> targets = upscale_target_choices(s.resolution, s.upscale_to);
+        for (const display::Resolution t : targets) target.control.choices.push_back(resolution_label(t));
+        target.control.chosen = static_cast<int>(std::find(targets.begin(), targets.end(), s.upscale_to) - targets.begin());
+        target.control.describe.state = resolution_label(s.upscale_to);
+        row_note(target, upscale_target_note(in.monitors));
+        row_note(target, moved);
+        if (const std::string why = upscale_to_why(s); !why.empty()) {
+            target.control.enabled = false;
+            target.control.why = why;
+            target.control.describe.why = why;
+        }
+        v.display.push_back(target);
+#if !defined(__ANDROID__) // (a phone's game has no FSR)
+        // Sharpening (display.ini's sharpness): FSR's own, in steps; greyed while upscaling is off, or not FSR's.
+        SettingRow sharp = setting("sharpness", ActionKind::kChoice, tr("settings.sharpness", "Sharpening"),
+                                   tr("settings.sharpness_about", "How much FSR sharpens its picture. More brings out "
+                                                                  "fine detail, but also makes edges harder."),
+                                   false);
+        const std::vector<uint32_t> steps = sharpness_choices(s.sharpness);
+        for (const uint32_t percent : steps) sharp.control.choices.push_back(sharpness_label(percent));
+        sharp.control.chosen = static_cast<int>(std::find(steps.begin(), steps.end(), s.sharpness) - steps.begin());
+        sharp.control.describe.state = sharpness_label(s.sharpness);
+        if (const std::string why = sharpness_why(s); !why.empty()) {
+            sharp.control.enabled = false;
+            sharp.control.why = why;
+            sharp.control.describe.why = why;
+        }
+        v.display.push_back(sharp);
+#endif
+        if (facts.caps.ray_tracing) v.display.push_back(ray_tracing_row(facts, s));
+        if (facts.caps.dlss5) dlss5_rows(v.display, facts, s);
         // (On a screen of another shape than 16:9: the game's picture fills it, the HUD 16:9 in its middle.)
         SettingRow picture = setting("picture", ActionKind::kChoice, tr("settings.picture", "Picture"),
                                      tr("settings.picture_about",
@@ -781,15 +1214,63 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
             picture.control.describe.state = picture.control.choices[picture.control.chosen];
         }
         v.display.push_back(picture);
-        SettingRow fps = setting("interpolation", ActionKind::kSwitch, tr("settings.fps", "120 fps"),
-                                 tr("settings.fps_about", "A frame between each two of the game's 60 every second: "
-                                                          "smoother motion on displays of 100 Hz and more."),
-                                 s.interpolation);
-        if (const std::string note = refresh_note(in.monitors); !note.empty()) {
-            fps.notes.push_back(text_line(note, Tone::kDim, true));
-            fps.control.describe.more.push_back(note);
-        }
+        // Frame rate (display.ini's frame_rate): the title's 60, or more with extra frames between.
+        SettingRow fps = setting("frame-rate", ActionKind::kChoice, tr("settings.frame_rate", "Frame rate"),
+                                 tr("settings.frame_rate_about",
+                                    "Pictures shown each second. The game itself runs at 60; above that, extra frames "
+                                    "between its own make motion smoother on a fast display."),
+                                 false);
+        for (const uint32_t rate : display::kFrameRates) fps.control.choices.push_back(frame_rate_label(rate));
+        fps.control.chosen = static_cast<int>(
+            std::find(std::begin(display::kFrameRates), std::end(display::kFrameRates), s.frame_rate) -
+            std::begin(display::kFrameRates));
+        fps.control.describe.state = frame_rate_label(s.frame_rate);
+        row_note(fps, refresh_note(in.monitors, s.frame_rate));
+        const std::string dlss5_stays = facts.caps.dlss5 ? dlss5_drawn_note(s) : std::string();
+        const auto row_warning = [](SettingRow& row, const std::string& note) {
+            if (note.empty()) return;
+            row.notes.push_back(text_line(note, Tone::kWarning, true));
+            row.control.describe.more.push_back(note);
+        };
+        row_warning(fps, dlss5_stays);
         v.display.push_back(fps);
+#if !defined(__ANDROID__)
+        // Extra frames (display.ini's extra_frames): how the frames between are made. Greyed while there are none.
+        SettingRow extra = setting("extra-frames", ActionKind::kChoice, tr("settings.extra_frames", "Extra frames"),
+                                   tr("settings.extra_frames_about",
+                                      "How the frames between the game's own 60 are made."),
+                                   false);
+        for (const display::ExtraFrames f : display::kExtraFrames)
+            extra.control.choices.push_back(extra_frames_label(f));
+        extra.control.chosen = static_cast<int>(
+            std::find(std::begin(display::kExtraFrames), std::end(display::kExtraFrames), s.extra_frames) -
+            std::begin(display::kExtraFrames));
+        extra.control.describe.state = extra_frames_label(s.extra_frames);
+        // (What the one chosen costs and gives, as measured: docs/ARCHITECTURE.md, Frame generation.)
+        if (s.extra_frames == display::ExtraFrames::kDrawn) {
+            const std::string cost = tr("settings.extra_frames_drawn_cost",
+                                        "Costs performance: the game draws the stage again for each extra frame, more "
+                                        "work for the graphics card and the processor the higher the frame rate.");
+            extra.notes.push_back(text_line(cost, Tone::kWarning, true));
+            extra.control.describe.more.push_back(cost);
+            row_note(extra, tr("settings.extra_frames_drawn_gives",
+                               "The sharpest picture. The camera and the stage move smoothly; the fighters stay at 60."));
+        } else {
+            row_note(extra, tr("settings.extra_frames_fsr_gives",
+                               "AMD's FSR 3 makes them from the finished pictures. The fighters move smoothly too, but the "
+                               "picture is softer and hits can show ghosts."));
+            row_note(extra, tr("settings.extra_frames_fsr_cost",
+                               "Less work for the processor. For the graphics card, less than Drawn at 240 fps with "
+                               "upscaling, but more at 120 fps without it, and far more on integrated graphics."));
+        }
+        row_warning(extra, dlss5_stays);
+        if (const std::string why = extra_frames_why(s); !why.empty()) {
+            extra.control.enabled = false;
+            extra.control.why = why;
+            extra.control.describe.why = why;
+        }
+        v.display.push_back(extra);
+#endif
         // (Added fighters draw 2-4 times a stock fighter's vertices; reduced takes off those that can go within
         // 1 mm of their shape: title/fighter_detail.h.)
         SettingRow detail = setting("fighter-detail", ActionKind::kChoice,
@@ -809,6 +1290,12 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
             detail.control.describe.state = detail.control.choices[static_cast<size_t>(detail.control.chosen)];
         }
         v.display.push_back(detail);
+        // (Arctic Dream's: title/snow_field.cpp. Phones: off unless Graphics is High.)
+        v.display.push_back(setting("deep-snow", ActionKind::kSwitch, tr("settings.deep_snow", "Deep snow"),
+                                    tr("settings.deep_snow_about",
+                                       "Arctic Dream's snow lies deep, and the fighters' steps and falls push "
+                                       "through it. Off: the stage's flat snow, as on the Wii U."),
+                                    s.deep_snow));
         v.display.push_back(setting("async-shaders", ActionKind::kSwitch,
                                     tr("settings.async_shaders", "Shaders in the background"),
                                     tr("settings.async_shaders_about",
@@ -832,8 +1319,7 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
                                     s.precompile_shaders));
         if (facts.caps.performance_preset) {
             SettingRow p = setting("performance", ActionKind::kButton, tr("settings.performance", "Performance"),
-                                   tr("settings.performance_about", "1280 × 720 without 120 fps: for a slower graphics "
-                                                                    "card."),
+                                   tr("settings.performance_about", "1280 × 720 at 60 fps: for a slower graphics card."),
                                    false);
             p.control.label = tr("settings.use", "Use");
             v.display.push_back(p);

@@ -36,6 +36,9 @@ public:
     virtual ~Backend() = default;
     virtual const char* name() const = 0;
     virtual void draw(const Registers& regs, const Draw& draw) = 0;
+    // A draw nobody is to see (title/unseen.cpp): what it would need is made ready, nothing is drawn.
+    // (In an intro's light, or the coming fight's.)
+    virtual void draw_unseen(const Registers&, const Draw&, bool /*fight*/) {}
     virtual void clear_color(const Registers& regs, const gx2::ColorBuffer& buffer, const float rgba[4]) = 0;
     virtual void clear_depth_stencil(const Registers& regs, const gx2::DepthBuffer& buffer, uint32_t flags,
                                      float depth, uint32_t stencil) = 0;
@@ -80,6 +83,7 @@ public:
     // while the GPU has yet to finish the previous frame, as they would
     // make the title wait for its flips (its speed comes first).
     virtual bool want_replays() { return true; }
+    virtual bool draws_extra_frames() { return true; } // (false: made another way, no replays)
     virtual void begin_replay(uint32_t) {}
     virtual void end_replay() {}
     virtual void frame_shown() {}
@@ -111,6 +115,11 @@ void prepare_guest_memory();
 // `ttt2 --precompile` (vulkan/draw.cpp): makes every pipeline the game
 // has needed on this computer, ahead of the game. The process's result.
 int precompile_shaders();
+
+// Before the process ends as it should (vulkan/draw.cpp): the shader caches'
+// writes still under way are given two seconds. What a slower disk does not
+// take by then is made again by the next run.
+void finish_cache_writes();
 
 // TTT2_DUMP_SHADERS support (shader_dump.cpp): records the shaders of a draw.
 void dump_shaders(const Registers& regs);

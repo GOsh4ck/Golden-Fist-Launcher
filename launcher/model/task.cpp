@@ -48,7 +48,9 @@ Progress::Kind progress_kind(TaskKind kind) {
     case TaskKind::kFileImport: return Progress::Kind::kFileImport;
     case TaskKind::kLauncherUpdate:
     case TaskKind::kLauncherFiles:
-    case TaskKind::kPackages: return Progress::Kind::kDownload;
+    case TaskKind::kPackages:
+    case TaskKind::kFsr4:
+    case TaskKind::kDlss5: return Progress::Kind::kDownload;
     case TaskKind::kShaders: return Progress::Kind::kCount;
     default: return Progress::Kind::kBuild;
     }
@@ -266,6 +268,24 @@ TaskResult task_result(const Caps& caps, const TaskSpec& spec, const TaskEnd& en
                  : cancelled ? tr("task.nothing_changed", "Nothing was changed.")
                              : why;
         break;
+    case TaskKind::kFsr4:
+        title = ok          ? tr("task.fsr4_ready", "FSR 4 is ready")
+                : cancelled ? tr("task.fsr4_cancelled", "Getting FSR 4 cancelled")
+                            : tr("task.fsr4_failed", "Getting FSR 4 failed");
+        detail = ok          ? tr("task.fsr4_ready_about", "With Upscaling on FSR 4, the game uses it from its next start.")
+                 : cancelled ? tr("task.nothing_changed", "Nothing was changed.")
+                             : why;
+        break;
+    case TaskKind::kDlss5:
+        title = ok          ? tr("task.dlss5_ready", "Neural Rendering is ready")
+                : cancelled ? tr("task.dlss5_cancelled", "Getting Neural Rendering cancelled")
+                            : tr("task.dlss5_failed", "Getting Neural Rendering failed");
+        // (Cancelled in its last step, the files are in place already.)
+        detail = ok          ? tr("task.dlss5_ready_about", "With Settings > Display > Neural Rendering on, the game uses it from "
+                                                            "its next start.")
+                 : cancelled ? tr("task.dlss5_cancelled_about", "It can be started again at any time.")
+                             : why;
+        break;
     case TaskKind::kShaders:
         // (The game starts whether or not they could be prepared: it makes
         // what is missing as it needs it.)
@@ -321,6 +341,8 @@ TaskResult task_result(const Caps& caps, const TaskSpec& spec, const TaskEnd& en
         break;
     }
     case TaskKind::kUninstall:
+    case TaskKind::kRemoveDlss5:
+    case TaskKind::kRemoveFsr4:
     case TaskKind::kRefusal: break; // (their own)
     }
     return r;

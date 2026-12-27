@@ -11,6 +11,8 @@ void require(bool ok,const char* message) { if(!ok) throw std::runtime_error(mes
 int main(int argc,char** argv) {
     using namespace cafe::vfs;
     auto root=fs::current_path()/ ("windows-vfs-smoke-"+std::to_string(GetCurrentProcessId()));
+    std::error_code ignored; // (of the clean-ups: a virus scanner may still have a file open)
+    fs::remove_all(root,ignored);
     require(fs::create_directory(root),"create test root");
     try {
         fs::create_directories(root/"game/content");
@@ -33,8 +35,8 @@ int main(int argc,char** argv) {
             require(rpx && rpx->size()>1000000 && (*rpx)[0]==0x7f && (*rpx)[1]=='E',"real Wii U executable read through runtime VFS");
             std::printf("Runtime VFS read real RPX: %zu bytes\n",rpx->size());
         }
-        fs::remove_all(root);
+        fs::remove_all(root,ignored);
         std::puts("Windows VFS game reads and binary save round trip passed");
         return 0;
-    } catch(const std::exception& e) { std::fprintf(stderr,"%s\n",e.what());fs::remove_all(root);return 1; }
+    } catch(const std::exception& e) { std::fprintf(stderr,"%s\n",e.what());fs::remove_all(root,ignored);return 1; }
 }

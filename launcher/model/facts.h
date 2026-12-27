@@ -11,6 +11,7 @@
 #include "command.h"
 #include "display.h"
 #include "keymap.h"
+#include "made_files.h"
 #include "paths.h"
 #include "release.h"
 #include "status.h"
@@ -52,6 +53,10 @@ enum class TaskKind {
     kInstallSource,   // Windows: More > Install from Wii U Source (worker "install")
     kUpdateInstalled, // Windows: More > Update Installed Game (worker "update")
     kBootstrap,       // Windows: the first start's "Getting the launcher ready"
+    kFsr4,            // Linux x86-64: Settings > Display > Upscaling's Get FSR 4 (get_fsr4.py)
+    kDlss5,           // Settings > Display's Get Neural Rendering (Linux get_dlss5.py, Windows worker "dlss5")
+    kRemoveDlss5,     // ... its Remove Neural Rendering (remove_made(), in-process, no Cancel)
+    kRemoveFsr4,      // Linux x86-64: ... its Remove FSR 4 (the same)
     kRefusal,         // no task: a refusal shown in the task panel (as a failed one)
 };
 const char* task_kind_name(TaskKind kind); // "install", ... (the Windows worker's name where there is one)
@@ -86,6 +91,27 @@ struct Caps {
     // Fighters > "Import fighters from a file" stands first, and what Tekken 7 and 8 from Steam would need is not
     // listed as missing while neither is there (ARM64, where they are seldom there; every other way stays).
     bool file_first = false;
+    // Settings > Display's Upscaling offers FSR 4 (AMD's own upscaler, from AMD's files: Windows' Set Up Game and
+    // Update download them; on Linux, x86-64 only, Get FSR 4 does, with the ffx-vk-linux library that runs them there).
+    // The game uses FSR 3 wherever FSR 4 cannot run.
+    bool fsr4 = false;
+    // Upscaling offers FSR 3: every computer (a phone's game has none).
+    bool fsr3 = true;
+    // Upscaling offers Snapdragon GSR 1: ARM64 Linux (handhelds) and phones. The game has it everywhere, but a PC's
+    // graphics card has the time for FSR (display.ini's `upscaler = gsr1` chooses it there).
+    bool gsr1 = false;
+    UpscalersOffered upscalers() const { return {gsr1, fsr3, fsr4}; }
+    // Linux x86-64: Upscaling's Get FSR 4 (with FSR 4 chosen): get_fsr4.py downloads AMD's files and ffx-vk-linux and
+    // builds it on this PC, into the data folder's fsr4 (Facts::fsr4 says whether they are there).
+    bool fsr4_get = false;
+    // x86-64 Linux and Windows: Settings > Display's DLSS 5 (a Radeon RX 9000's: the game says whether this PC can,
+    // Facts::dlss5_check) and Get Neural Rendering, which makes the data folder's dlss5 (Facts::dlss5).
+    bool dlss5 = false;
+    // There too, and on phones: Settings > Display's Ray tracing (any card or phone's chip with ray queries:
+    // Dlss5Check::rays).
+    bool ray_tracing = false;
+    // Android: the texts say "this phone" and "graphics chip".
+    bool phone = false;
     std::set<TaskKind> cancellable; // the tasks whose Cancel works
     ClosePolicy close_policy = ClosePolicy::kAskStopAndQuit;
     // The banner's note: "native Linux program" / "native Windows program".
@@ -94,6 +120,7 @@ struct Caps {
     // processor: whose launcher it is (file_first on ARM64); tests that replay recordings give it.
     static Caps linux_caps(Processor processor = kProcessor);
     static Caps windows_caps();
+    static Caps phone_caps(); // the Android app's
 };
 
 // ---------------------------------------------------------------- the facts
@@ -200,6 +227,63 @@ struct LauncherSettings {
 inline constexpr int kTextSizes[] = {100, 125, 150};
 inline constexpr const char* kPrompts[] = {"Automatic", "Keyboard", "Xbox", "PlayStation", "Nintendo"};
 
+// Linux: the files Get FSR 4 puts in the data folder's fsr4 (tools/characters/ttt2char/fsr4.py): AMD's two DLLs, the
+// ffx-vk-linux library built here, bridge.ini naming it. current: put there from this launcher's pins (bridge.ini's
+// lock is the SHA-256 of the importer's ttt2char/fsr4.lock.json); else Get FSR 4 offers to update them.
+// there: any file of it is, whole or not; work: where Get FSR 4 downloads and builds (Remove FSR 4).
+struct Fsr4Files {
+    fs::path folder;
+    bool ready = false, current = false;
+    bool there = false;
+    fs::path work = {};
+    bool operator==(const Fsr4Files&) const = default;
+};
+// What `folder` holds as Get FSR 4 leaves it, `lock` the importer's fsr4.lock.json (empty: none, never current).
+Fsr4Files fsr4_files(const fs::path& folder, const fs::path& lock);
+
+// What Get Neural Rendering puts in the data folder's dlss5 (tools/characters/ttt2char/dlss5.py): the plugin built here, the
+// engine's shaders, the network's files, dlss5.json with every file's size. current: made from this launcher's pins
+// and plugin sources (dlss5.json's recipe is dlss5_recipe()); else Update Neural Rendering makes it again. stopped: the game's
+// marker file is there, the game ended while it was starting DLSS 5 (it leaves DLSS 5 off until the file is gone).
+// there: any file of it is, whole or not; work: where Get Neural Rendering downloads and builds; cache: what the
+// plugin keeps between the game's runs (Remove Neural Rendering).
+struct Dlss5Files {
+    fs::path folder;
+    bool ready = false, current = false, stopped = false;
+    bool there = false;
+    fs::path work = {}, cache = {};
+    bool operator==(const Dlss5Files&) const = default;
+};
+inline constexpr const char* kDlss5Marker = "starting.txt";
+Dlss5Files dlss5_files(const fs::path& folder, const std::string& recipe);
+// What Get Neural Rendering would make it from, as dlss5.py's recipe_id says it: the plugin's sources below `importer`'s source
+// tree (or beside it, installed) and the importer's dlss5.lock.json. "" when they are not there. Read once per run.
+std::string dlss5_recipe(const fs::path& importer);
+
+// What the installed game says of this PC (its --dlss5-check, one line of JSON), asked when Settings opens. (Android:
+// the app's GPU check answers in its place, gpu_report_answer below.)
+struct Dlss5Check {
+    enum class State { kNotAsked, kAsking, kNoAnswer, kKnown };
+    State state = State::kNotAsked;
+    bool ok = false;
+    std::string reason, gpu, driver, need, folder, text; // as the game says them ("vendor", ..., "ready", ...)
+    int rays = -1;         // Ray tracing: 1 this PC's card can, 0 it cannot; -1: the game does not say (an older one)
+    std::string rays_lack; // ... what it lacks, as Vulkan names it
+    bool operator==(const Dlss5Check&) const = default;
+};
+Dlss5Check parse_dlss5_check(const std::string& output);
+
+// Android's answer to the same question: the report of the app's GPU check (files/logs/gpu-check.txt, written by
+// runtime/src/android/gpu_check.cpp and GpuCheckService.java), which has a part for the phone's own driver and, where
+// the game takes another (Turnip, a driver the player installed), one for that after it.
+//
+// As the game's line of JSON for parse_dlss5_check: rays, rays_lack and gpu for the driver the game takes. "" when the
+// report does not say (an older app's, a driver that did not answer, a check that could not run).
+std::string gpu_report_answer(const std::string& report);
+// Whether the report is of this app on this Android (its first line is `app`, Storage.appInfo's) and of `driver`, the
+// Vulkan driver chosen in Settings (android.ini's vulkan_driver). Else the check runs again.
+bool gpu_report_current(const std::string& report, const std::string& app, const std::string& driver);
+
 struct Facts {
     Caps caps = Caps::linux_caps();
     std::string launcher_version; // this launcher's ("0.8.0")
@@ -207,12 +291,17 @@ struct Facts {
     // The pieces (Linux: find_kit/find_importer/find_python; Windows: the files folder's).
     fs::path kit, importer, python;
     bool builder = false;     // <kit>/bin/ttt2-build exists (Linux) / the build tools can be made (Windows: true)
+    // Windows: what the game program needs and this PC's processor lacks (missing_cpu_features): no task that builds
+    // or runs the program starts. (Linux: the preflight's check, and ttt2-build's own.)
+    std::vector<std::string> processor_lacks;
+    bool own_compiler = false; // the kit brings its compiler (kit_compiler: the AppImage's)
     std::string this_build;   // kit_version ("0.8.0-1cab8c68f39b"); Windows: files_id in that form
     std::string build_commit; // this build's commit, empty when not known
 
     // The install.
     Install install;        // state, folder, the unfinished install's .wua
     std::string game_built; // what built the installed program (built_version / installed_by), empty: unknown
+    bool no_program = false; // the installed game's program is gone or empty (Linux): an update builds it again
     bool icon = false;      // <folder>/icon.png is there (the banner's)
     fs::path chosen_game;   // a .wua chosen or given (Linux: shown in the card)
     // The copies chosen for Tekken 3's characters (launcher.ini, LauncherSettings): the status asks about them, an
@@ -236,6 +325,10 @@ struct Facts {
     std::map<std::string, bool> outfits; // the outfit boxes clicked, by character
     bool dlc_expanded = false;
     std::optional<Transfer> transfer; // Fighters' Export / Import page, while it is open
+
+    Dlss5Files dlss5;       // what Get Neural Rendering made (Environment::look)
+    Dlss5Check dlss5_check; // whether this PC can run it, as the game says
+    Fsr4Files fsr4; // Linux: AMD's FSR 4 files and ffx-vk-linux, as Get FSR 4 put them (Environment::look)
 
     std::optional<TaskFacts> task;     // the task that runs
     std::optional<MainNews> main_news; // what main (or a test build's branch) has beyond this build

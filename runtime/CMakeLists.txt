@@ -38,7 +38,9 @@ add_library(cafe_runtime OBJECT
     ${TTT2_INSTALL_SOURCE}
     src/gpu/command_processor.cpp
     src/gpu/display.cpp
+    src/gpu/dlss5.cpp
     src/gpu/looks.cpp
+    src/gpu/nr_panel.cpp
     src/gpu/null_backend.cpp
     src/gpu/overlay.cpp
     src/gpu/replacements.cpp
@@ -47,7 +49,19 @@ add_library(cafe_runtime OBJECT
     src/gpu/vulkan/context.cpp
     src/gpu/vulkan/draw.cpp
     src/gpu/vulkan/formats.cpp
+    src/gpu/vulkan/guest_caches.cpp
     src/gpu/vulkan/interpolate.cpp
+    src/gpu/room_light.cpp
+    src/gpu/studio.cpp
+    src/gpu/vulkan/room_tracer.cpp
+    src/gpu/vulkan/room_tracer_points.cpp
+    src/gpu/stage_load.cpp
+    src/gpu/vulkan/memory_watch.cpp
+    src/gpu/vulkan/ray_light.cpp
+    src/gpu/vulkan/ray_shadows.cpp
+    src/gpu/vulkan/nr.cpp
+    src/gpu/vulkan/nr_heads.cpp
+    src/gpu/vulkan/nr_scenery.cpp
     src/gpu/vulkan/bench.cpp
     src/gpu/vulkan/overlay.cpp
     src/gpu/vulkan/present.cpp
@@ -57,7 +71,12 @@ add_library(cafe_runtime OBJECT
     src/gpu/vulkan/stream_out.cpp
     src/gpu/vulkan/targets.cpp
     src/gpu/vulkan/textures.cpp
+    src/gpu/vulkan/upscale.cpp
+    src/gpu/vulkan/framegen.cpp
+    src/gpu/vulkan/upscale_motion.cpp
+    src/gpu/vulkan/stretch_check.cpp
     src/host/audio.cpp
+    src/host/background_thread.cpp
     src/host/display_settings.cpp
     src/host/game_settings.cpp
     src/host/keymap.cpp
@@ -81,11 +100,18 @@ add_library(cafe_runtime OBJECT
     src/title/giant_body.cpp
     src/title/framedata.cpp
     src/title/gauge.cpp
+    src/title/fighter_heads.cpp
+    src/title/fighter_vectors.cpp
+    src/title/skinning_wait.cpp
     src/title/input_delay.cpp
+    src/title/snow_field.cpp
+    src/title/stage_light.cpp
     src/title/paint.cpp
     src/title/player_name.cpp
     src/title/controllers.cpp
     src/title/practice.cpp
+    src/title/test_room.cpp
+    src/title/unseen.cpp
     src/title/presentation.cpp
     src/title/roster.cpp
     src/title/solo_ghost.cpp
@@ -146,30 +172,80 @@ elseif(ANDROID)
     find_path(SHADERC_INCLUDE_DIR shaderc/shaderc.h REQUIRED)
     target_include_directories(cafe_runtime PRIVATE ${SHADERC_INCLUDE_DIR})
     target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
-    # Vulkan by function pointers, from the system's loader or a driver of its own (gpu/vulkan/loader.h): volk (MIT,
-    # pinned), its header only (compiled in loader.cpp; not its CMake project); not linked to libvulkan.so.
+    target_compile_definitions(cafe_runtime PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+else()
+    find_library(SHADERC_LIBRARY NAMES shaderc_shared REQUIRED)
+    target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
+endif()
+if(WIN32 OR ANDROID)
+    # Vulkan by function pointers (gpu/vulkan/loader.h), not linked to the system's loader: on Android it may come from
+    # a driver of the game's own; a Windows PC's vulkan-1.dll may be older than its driver, without Vulkan 1.3's
+    # functions. volk (MIT, pinned), its header only (compiled in loader.cpp; not its CMake project).
     include(FetchContent)
     FetchContent_Declare(volk URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.335.0.tar.gz
         URL_HASH SHA256=ca2beb1ab9bf272895bc0152ef29b437d178d837bae4a76d0022b7bbafb3c483
         SOURCE_SUBDIR sources-only)
     FetchContent_MakeAvailable(volk)
+    # Every target that calls Vulkan is compiled so: a call by name in one that is not would be a call of the pointer
+    # itself, which has the function's name.
+    function(ttt2_vulkan_by_pointers target)
+        target_include_directories(${target} PRIVATE ${volk_SOURCE_DIR})
+        target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES)
+        target_compile_options(${target} PRIVATE "SHELL:-include volk.h")
+    endfunction()
     target_sources(cafe_runtime PRIVATE src/gpu/vulkan/loader.cpp)
-    target_include_directories(cafe_runtime PRIVATE ${volk_SOURCE_DIR})
-    target_compile_definitions(cafe_runtime PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
-    target_compile_options(cafe_runtime PRIVATE "SHELL:-include volk.h")
+    ttt2_vulkan_by_pointers(cafe_runtime)
     set(TTT2_VULKAN Vulkan::Headers)
-else()
-    find_library(SHADERC_LIBRARY NAMES shaderc_shared REQUIRED)
-    target_link_libraries(cafe_runtime PUBLIC OpenSSL::Crypto)
 endif()
+if(WIN32)
+    set(TTT2_SHADERC_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/shaderc/libshaderc/include)
+elseif(ANDROID)
+    set(TTT2_SHADERC_INCLUDE_DIR ${SHADERC_INCLUDE_DIR})
+endif()
+# Upscaling (FSR) through AMD's FFX API: ttt2_upscale, with the built-in FSR 3.1 off Android.
+include(fsr3.cmake)
+if(WIN32)
+    ttt2_vulkan_by_pointers(ttt2_fsr3)
+endif()
+# And with Snapdragon GSR 1: ttt2_gsr1, everywhere.
+include(gsr.cmake)
 target_link_libraries(cafe_runtime PUBLIC cafe_rpx cafe_title ZArchive::zarchive amd_addrlib cafe_latte
-    ${TTT2_VULKAN} SDL3::SDL3 ${SHADERC_LIBRARY})
+    ${TTT2_VULKAN} SDL3::SDL3 ${SHADERC_LIBRARY} ttt2_upscale ttt2_gsr1)
 # Vulkan structures are initialised with only their sType.
 target_compile_options(cafe_runtime PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+
+# The stages with traced light: a file each in gpu/stages/, whose function has its name.
+file(GLOB TTT2_STAGES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/stages CONFIGURE_DEPENDS src/gpu/stages/*.cpp)
+set(TTT2_STAGE_FILES)
+set(TTT2_STAGE_NAMES)
+set(TTT2_STAGE_LIST)
+foreach(file IN LISTS TTT2_STAGES)
+    get_filename_component(name ${file} NAME_WE)
+    list(APPEND TTT2_STAGE_FILES src/gpu/stages/${file})
+    string(APPEND TTT2_STAGE_NAMES "const Hand& ${name}();\n")
+    string(APPEND TTT2_STAGE_LIST "&${name}(), ")
+endforeach()
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/stages/all_hands.cpp CONTENT "// (runtime/CMakeLists.txt)
+#include \"gpu/stage_scene.h\"
+
+namespace cafe::gpu::stage {
+@TTT2_STAGE_NAMES@
+std::span<const Hand* const> all_hands() {
+    static const Hand* const all[] = {@TTT2_STAGE_LIST@};
+    return all;
+}
+
+} // namespace cafe::gpu::stage
+" @ONLY)
 
 # The title's file formats and the pictures and texts made from them
 # (title/): no runtime, so tests use them on synthetic data.
 add_library(cafe_title STATIC
+    src/gpu/stage_files.cpp
+    src/gpu/stage_fireworks.cpp
+    ${TTT2_STAGE_FILES}
+    ${CMAKE_CURRENT_BINARY_DIR}/stages/all_hands.cpp
+    src/gpu/stage_scene.cpp
     src/title/archive.cpp
     src/title/command_list.cpp
     src/title/draw.cpp
@@ -195,6 +271,8 @@ add_library(cafe_latte STATIC
     src/latte/decode.cpp
     src/latte/disassemble.cpp
     src/latte/environment.cpp
+    src/latte/shadow_lookup.cpp
+    src/latte/traced_light.cpp
     src/latte/translate.cpp)
 target_include_directories(cafe_latte PUBLIC src)
 target_compile_features(cafe_latte PUBLIC cxx_std_20)

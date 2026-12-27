@@ -113,8 +113,8 @@ public class GameActivity extends SDLActivity {
             } catch (java.io.IOException e) {
                 Log.w(TAG, "driver: no mark: " + e);
             }
-            watchFirstPicture();
         }
+        watchFirstPicture();
         // (A custom driver that did not start now, or in the shaders' process just before: a short line over the game,
         // as Android cuts a toast to two lines; the launcher says why.)
         final String[] note = DriverStore.unshownFallback(this);
@@ -134,10 +134,11 @@ public class GameActivity extends SDLActivity {
     }
 
     /**
-     * A custom driver whose swapchain Android's Vulkan loader cannot make (it makes it from the driver's gralloc
-     * answers) leaves the game black, running: the game's log says "no swapchain" before any swapchain. Then the game
-     * ends as if it had stopped (no left mark): the launcher, in front again, reads the driver's mark and the log, sets
-     * Vulkan driver back to Automatic and starts the game again on it, saying why.
+     * A driver whose swapchain Android's Vulkan loader cannot make (it makes it from the driver's gralloc answers),
+     * whatever the game asks for (runtime/src/gpu/vulkan/swapchain_asks.h), leaves the game black, running: the game's
+     * log says "no swapchain" before any swapchain. Then the game ends as if it had stopped (no left mark): the
+     * launcher, in front again, reads the log and says so. After a custom driver (its mark) it sets Vulkan driver back
+     * to Automatic and starts the game again on it, saying why.
      */
     private void watchFirstPicture() {
         final File log = Storage.gameLog(this);
@@ -148,7 +149,7 @@ public class GameActivity extends SDLActivity {
                 final String text = firstOf(log, 256 << 10);
                 if (text.contains("ttt2: GPU: swapchain ")) return;
                 if (text.contains("ttt2: GPU: no swapchain ")) {
-                    Log.w(TAG, "Vulkan: the custom driver made no swapchain: the game ends, the launcher starts it on Automatic");
+                    Log.w(TAG, "Vulkan: no swapchain could be made: the game ends, the launcher says why");
                     runOnUiThread(this::finish);
                     return;
                 }
@@ -178,6 +179,8 @@ public class GameActivity extends SDLActivity {
         final String key;
         /** A custom driver that did not start, this start: its name and why (the game took Automatic). */
         String[] fellBack;
+        /** The choice it was taken for (android.ini vulkan_driver). */
+        String setting = "";
 
         Driver(long handle, String name, String said, String key) {
             this.handle = handle;
@@ -220,6 +223,8 @@ public class GameActivity extends SDLActivity {
             chosen = automatic(c);
         }
         if (start) DriverStore.pipelinesFor(c, chosen.key);
+        // (Another word is Automatic, as the launcher reads it.)
+        chosen.setting = setting.equals("system") || setting.startsWith("custom:") ? setting : "auto";
         return chosen;
     }
 

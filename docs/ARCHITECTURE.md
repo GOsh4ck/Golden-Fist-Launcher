@@ -245,7 +245,14 @@ Shaders read guest memory directly through buffer device addresses
 (`shader_abi.h`): vertex buffers (decoded and endian-swapped in the
 shader), uniform blocks (raw little-endian, as the title stores them) and
 buffer fetches; stream-out (`MEM_STREAM`) writes guest memory the same
-way. `cafe-shader translate <dump dir>` translates and compiles every
+way. A uniform block read at fixed indices (`block_mask`) is a uniform
+buffer binding instead, bound where the draw's constants are: guest
+memory, a frame record, the upload ring or the video memory copies of
+stream-out draws (`Renderer::locate_bytes`, which must know every buffer
+a draw's constants can point into). A block in none of them is read as
+zeros, and the log says so: issue #171, where the fighters' dirt and water
+went missing on discrete GPUs because the video memory copies were left
+out. `cafe-shader translate <dump dir>` translates and compiles every
 draw recorded with `TTT2_DUMP_SHADERS`.
 
 ### Vulkan renderer
@@ -260,10 +267,13 @@ attachment formats and blend state.
   of stream-out draws ends the rendering pass for a barrier, which a pass
   cannot hold, so the draws reading the output see all of it.
 - Ways around what a driver lacks (phones, the Android emulator), each
-  taken only then and named in a `ttt2: GPU: ways around` line; a PC's
-  GPU has everything and takes none (`TTT2_GPU_FORCE=sets,mremap,bc,streamout`
-  forces them for tests). Without push descriptors, descriptor sets from
-  pools per command-buffer slot, reset when its submission is done.
+  taken only then and named in a `ttt2: GPU: ways around` line (memory
+  kept in step by hand in the `guest memory` one); a PC's
+  GPU has everything and takes none (`TTT2_GPU_FORCE=sets,mremap,bc,streamout,noncoherent`
+  forces them for tests, and `fullfloat` FSR 3's full-precision shaders;
+  `swapstorage`, `swapimages`, `swapmode`, `noswap` refuse swapchains,
+  below).
+  Without push descriptors, descriptor sets from pools per command-buffer slot, reset when its submission is done.
   Without host import and placed mapping (VK_EXT_map_memory_placed;
   ARM64 Linux uses it), host-visible device memory whose mapping is moved
   onto the guest addresses with `mremap`: whole where the driver maps it
@@ -276,8 +286,30 @@ attachment formats and blend state.
   at start (`GuestMemory::move_here`) by transfer commands and by a
   compute shader reading and writing through the device address, as
   draws do (memory that loses those words stops the game there, with
-  what each check saw; `TTT2_GPU_FORCE=noncoherent` puts guest memory in
-  a type the processor does not see coherently, to test that it does).
+  what each check saw).
+  Without memory that the processor caches and the GPU sees through those
+  caches (`guest_memory_type.h`: Adreno GPUs whose kernel driver shares
+  none, kgsl without `ADRENO_IOCOHERENT`: the 610, the 702 and the 619 of
+  the Snapdragon 480 and 695), guest memory is cached and not coherent,
+  and kept in step by hand (`guest_caches.cpp`), as on the console: before
+  each draw what its shaders can read there (`Renderer::keep_in_step`: the
+  uniform blocks, buffers and vertices the constants name) is written back
+  (`dc cvac`), a line once per submission of the title; what a stream-out
+  draw writes is written back and dropped (`dc civac`); and what the title
+  reads of it, it asks for with `DCInvalidateRange`. The first MiB is
+  checked that way at start. No light by rays there. Uncached memory, the
+  other choice, is taken only for a moved mapping with nothing better (the
+  title then takes seconds for a picture; the GPU check refuses it).
+  `TTT2_GPU_FORCE=noncoherent` takes this way on a phone that has both. On
+  a PC it tests it: the GPU gets a memory of its own that holds only what
+  was written back for this submission, all else a pattern, and the title
+  a pattern where the GPU wrote until it asks. In a practice fight on
+  llvmpipe the pictures and the fighters' state were those of a run
+  without it, per frame 10.5 MB written back (0.1 MB of it changed since
+  the last time) and 2.8 MB given to stream-out in 6 submissions, no line
+  written by both sides; with the vertices left out the picture was black.
+  The time it takes is in the log (`MB of guest memory written back`). Not
+  yet run on such a phone.
   Without textureCompressionBC, BC1-5
   decoded by a compute shader of our own on upload into RGBA8, R8 or RG8
   (the hardware interpolates in more than 8 bits: up to 1/255 apart).
@@ -324,28 +356,46 @@ attachment formats and blend state.
   compared with each other, not with the native one, and "so-check"
   (`TTT2_SHADOWS=0`) compares compute's data with the vertex shaders',
   word by word.
-- Which Vulkan driver (Android only; PCs link the system's Vulkan loader
-  as before). Android's own loader opens only the phone's driver, and
-  Adreno phones' drivers (Qualcomm's) often have Vulkan 1.1 or 1.2, which
-  the renderer cannot use, where Mesa's Turnip driver has 1.3 (the test
-  phone's Adreno 618: Qualcomm's 1.1.128, Turnip 26.3.2 1.3.363 with BC
-  textures and push descriptors). So on Android the renderer calls
-  Vulkan through function pointers (volk, MIT, fetched pinned when
-  building) that `loader.cpp`
-  fills from the first Vulkan call on: from a driver library the app
-  opened (`use_vulkan_driver`, a `dlopen` handle such as
-  libadrenotools' or a `vkGetInstanceProcAddr`), else from the library
-  named by `TTT2_VULKAN_DRIVER` (a loader's `vkGetInstanceProcAddr`, a
-  desktop driver's `vk_icdGetInstanceProcAddr` or an Android driver's
-  `HMI` module, as Turnip built for Android has only that), else from
-  the system's `libvulkan.so`. Device functions come from the driver
-  itself (no loader in between). A driver library on its own has no
+- Where Vulkan comes from. Linux links the system's Vulkan loader. On
+  Windows and Android the renderer (and the built-in FSR 3) calls Vulkan
+  through function pointers (volk, MIT, fetched pinned when building)
+  that `loader.cpp` fills from the first Vulkan call on. On Windows they
+  come from the PC's `vulkan-1.dll`, which graphics drivers bring: one from
+  before Vulkan 1.3 has none of 1.3's functions among its exports (a
+  program linked with them does not start there), but hands out the
+  driver's by name. Without that DLL, without a driver, or with one that
+  has no Vulkan 1.3 the game stops with a line that says to install the
+  graphics card's newest driver; the launcher's setup says so before it
+  builds (`launcher/windows/vulkan_check.py`, which asks the drivers in a
+  process of its own and lets a PC through whose drivers do not answer).
+- Which Vulkan driver (Android only). Android's own loader opens only
+  the phone's driver, and Adreno phones' drivers (Qualcomm's) often have
+  Vulkan 1.1 or 1.2, which the renderer cannot use, where Mesa's Turnip
+  driver has 1.3 (the test phone's Adreno 618: Qualcomm's 1.1.128,
+  Turnip 26.3.2 1.3.363 with BC textures and push descriptors). So on
+  Android `loader.cpp` fills the pointers from a driver library the app
+  opened (`use_vulkan_driver`, a `dlopen` handle such as libadrenotools'
+  or a `vkGetInstanceProcAddr`), else from the library named by
+  `TTT2_VULKAN_DRIVER` (a loader's `vkGetInstanceProcAddr`, a desktop
+  driver's `vk_icdGetInstanceProcAddr` or an Android driver's `HMI`
+  module, as Turnip built for Android has only that), else from the
+  system's `libvulkan.so`. Device functions come from the driver itself
+  (no loader in between). A driver library on its own has no
   window surfaces (no loader): `adb shell` runs are offscreen.
   `tools/android/turnip.sh` builds Turnip from a pinned Mesa release
   (SHA-256 checked) with the NDK, without Mesa's android-strict filter
   (it hides VK_EXT_map_memory_placed: with it Turnip maps guest memory in
   place itself, no way around at all on the Adreno 618, as fast as the
-  moved mapping); nothing of Mesa is in the repository.
+  moved mapping); of Mesa only the lines around our one change to it are
+  in the repository (`tools/android/turnip-linear-buffers.patch`). On
+  Android the phone's allocator decides how a swapchain image lies in
+  memory, and Mesa reads that out of Qualcomm's private buffer handle,
+  which it knows by a word the Snapdragon 8 Elite's allocator, by reports to
+  Mesa, no longer writes. Turnip then drew tiled and compressed (UBWC) into a buffer of
+  plain rows: a black screen with thin repeating bands on the Adreno 830
+  (issue #178). With the change, a buffer Mesa knows nothing about that is
+  too small for the compressed layout is taken as the plain rows it holds;
+  phones whose handles have the word are not touched.
   When no GPU qualifies on Android the program says, for each, what its
   driver lacks of 1.2 and 1.3 and, on an Adreno GPU with its own
   driver, that Turnip would run the game. The player can also install
@@ -382,9 +432,10 @@ attachment formats and blend state.
   overwritten by stream-out in place; anything else reads guest memory. A
   draw using guest memory under a copy back not yet finished gets a
   barrier first. The stream-out draws writing video memory read their
-  buffer resources and uniform blocks (bone palettes) from copies the CPU
-  writes into host-visible video memory as the draw is built (as
-  interpolation's records do). Replays (120 fps) do not run the skinning
+  buffer resources and uniform blocks (bone palettes; the dirt and water
+  of `ForDirtyParam`) from copies the CPU writes into host-visible video
+  memory as the draw is built (as interpolation's records do), uniform
+  blocks bound from there in place. Replays (120 fps) do not run the skinning
   draws (stream-out draws that draw nothing), so they read none of those
   inputs in place.
   The 10 s statistics add a `video memory:` line (copies, reads from video
@@ -482,6 +533,173 @@ attachment formats and blend state.
   1280x720, both at 60 fps; High Automatic with 120 fps) and the first
   start picks one by the GPU its GPU check names. On a Snapdragon 732G
   (Adreno 618, Turnip) a fight runs at 50 fps at 960x540, 42 at 1280x720.
+- Upscaler (display.ini's upscaler; FSR on computers only; `gpu/vulkan/upscale.cpp`,
+  `upscale_motion.cpp`, `upscale_provider.cpp`): the TV image and its HUD
+  depth buffer are drawn at the output scale (`upscale_to`), every other
+  screen-sized target at the render scale. The upscaler's slot is the
+  title's stretch of its finished 3D scene (the composite, as wide as the
+  title's dynamic width) into the TV image, found by strict rules once a
+  frame; FSR writes the TV image there in the stretch's place, and the HUD
+  is drawn over it at the output size. FSR gets the composite, the scene's
+  depth (not inverted, infinite far), motion vectors (the scene's depth
+  reprojected with this and the last frame's camera from the title's
+  constants, and with the stage's own step: the title's camera does not turn
+  in a fight, the stage does, in its draws' world matrices, while the ground
+  of an endless stage does not, so the top bit of the scene's stencil keeps
+  which of the two each pixel is, and the title's own use of that stencil gets
+  the other seven: it counts the surfaces of a Tag Assault's glowing partner
+  and of the menus' beams of light there and draws them where it is not 0;
+  then the fighters' velocity pass drawn again over it, which
+  the title leaves out with its motion blur where its main thread or the GPU
+  works 95 % of a 60 Hz frame or more, so `title/fighter_vectors.cpp` keeps
+  it while the upscaler runs, and with it the stage's own people, whom the
+  title skins with stream-out draws too but leaves out of that pass: a scene
+  draw whose vertex buffer 1 was written by a stream-out draw of its frame is
+  drawn again as well, against the vertices the same draw read a frame before;
+  people farther off are flat pictures stepping through a texture's cells, which
+  no vector describes: where such a draw changes its cell (constant block 8's
+  texture offset jumps), its pixels go into FSR's reactive mask;
+  render pixels, y down) and the jitter (FSR's
+  Halton (2, 3) sequence, a viewport offset on the scene's draws and those into its depth buffer alone, on while FSR runs). It comes through
+  AMD's FFX API: `fsr3` is the built-in FSR 3.1 (FidelityFX SDK 1.1.4 in
+  `runtime/third_party`, its shaders compiled with shaderc the first time
+  and kept in the cache folder's `fsr`), the same on Linux and Windows;
+  `fsr4` is AMD's signed DLLs (the launcher downloads them; on x86-64 Linux
+  through ffx-vk-linux, which the launcher's Get FSR 4 builds there: see
+  [FSR 4 on Linux](#fsr-4-on-linux)) when they offer an FSR 4 for the GPU,
+  else the built-in with a line saying why.
+  The context is made at the start for the largest render size, with
+  dynamic resolution (the scene's width changes without losing history);
+  FFX's Vulkan backend reuses its views and descriptors three dispatches
+  later, so a dispatch waits for the one three before. Where FSR does not
+  run (no vectors in a frame, a failure) our bilinear stretch takes its
+  place and its next frame starts without history; where no slot is found
+  the title's own stretch draws. A cut starts it again too: the title's own
+  word for it, or a jump of the camera (`camera_cut.h`: more than 1.5 m in a
+  frame, but not up to 5 m with hardly a turn, nor where it goes on like the
+  frame before's step: a camera flies through intros and menus with 1.5 to 4 m
+  a frame, a cut is mostly 10 m and more). Extra frames (Frame interpolation, below)
+  go through the same slot: their camera and world matrices come from the
+  blended constants the replay draws with, their fighters stand as in their
+  title frame, and the vectors go to the picture drawn last, whichever it
+  was. All pictures share one history and one context, in the order drawn (a
+  title frame, its extra frames, the next title frame): with a history for
+  each phase, still scenes flickered more at 60 Hz (each history settles a
+  little differently; in motion there was no difference to see), each took
+  its own video memory (45 MB for FSR 3 from 640x360 to 1920x1080), and one
+  had to start again whenever extra frames had been left out. The extra frames' jitter is a part of the sequence away from their
+  title frame's. Unblended extra frames and those of a cut show their title
+  frame's finished picture. The view window's replay stays out of it (the
+  title's stretch, no jitter), and FSR's time counts in the rules that leave
+  extra frames out. Logs: `ttt2: upscale: <implementation>, version <v>,
+  <render> -> <output>` at the start and every 10 s `ttt2: upscale: N
+  frames, X ms each on the GPU, M fallbacks; E extra frames as well, R that
+  show their title frame's picture`.
+- Neural rendering, DLSS 5's (display.ini's `dlss5 = on`, on RDNA 4 (AMD
+  Radeon RX 9000 series) alone; `gpu/vulkan/nr.h` has the whole story,
+  `plugins/nr/README.md` the plugin, [DLSS 5](#dlss-5) where it comes from):
+  a plugin runs a network on the scene's own picture before the title's post effects,
+  at the render size and so before the upscaler. It takes the upscaler's
+  vectors and depth (`upscale_vectors()`: made once a pass for both), keeps
+  its own GPU time out of the title's clock samples
+  (`gpu::leave_untimed()`), and allows only generated extra frames. The
+  fighters' heads get a second run (`gpu/vulkan/nr_heads.h`, `nr_heads.cpp`):
+  the spheres the title tests hits on heads against (player +2168 + 8 * 24)
+  go with the frame's commands (`title/fighter_heads.cpp`, `kHleFighterHeads`),
+  each head's box is enlarged into a cell of a picture of its own (two side by
+  side, two by two in a tag), with an instance, vectors and history of its
+  own, and what the network changed there goes over the first run's by the
+  distance from the head. A partner waiting outside follows the lead with his
+  spheres though he is not drawn: his move (`Co_Change_Kam`) tells.
+  A third run (`gpu/vulkan/nr_scenery.cpp`) gives the
+  stage alone the network's natural look, on the title's finished picture
+  (before the upscaler) at 480 rows: the fighters (the mask the vectors' pass
+  leaves) are cut out of what the network is given and filled from round them,
+  or it lights them with a glow that stays on the sky beside them. It runs
+  in every second frame; in between the last change is moved along the
+  vectors. Together 12 to 13 ms of the GPU a frame on an RX 9060 XT at
+  2560x1440 (Mesa). Where the GPU steadily misses 60 frames a second the
+  speed guard (`gpu/vulkan/nr_guard.h`) leaves parts out for the rest of the
+  run, never the other way. A plugin that fails in play is out of the run too:
+  `Renderer::neural_off()`.
+- Frame generation (display.ini's `extra_frames = fsr`, computers only;
+  `gpu/vulkan/framegen.cpp`): the frames between the title's made by AMD's
+  FSR 3 frame generation from the finished pictures, in place of drawing the
+  frame again (Frame interpolation, below). It is the FidelityFX SDK 1.1.4's
+  in `runtime/third_party`, through the same FFX API as the built-in FSR 3.1
+  and without AMD's swapchain: it writes images of ours, which present.cpp
+  shows as it shows drawn ones, the real frame last, so the delay is the
+  same. Its inputs are the upscaler's: the picture before the HUD (the
+  slot's output, with GSR 1 a copy of the TV image; without an upscaler our
+  own stretch makes it there), the
+  finished TV image (where the two differ by more than 10 % in a channel is
+  HUD, and this frame's pixel is taken as it is, so the HUD stays sharp and
+  steps at 60), the scene's depth and the motion vectors with the fighters'
+  own. AMD's shaders make one picture, halfway; ours take the place on the
+  way, so 180 and 240 work too, one optical flow for all pictures of a frame.
+  Nothing is logged and nothing drawn again. The fighters move in these
+  pictures (drawn extra frames show the real frame's pose), but what has no
+  vectors is guessed from the pictures: a fighter whose pose jumps within a
+  frame (a hit) shows twice, half transparent, in that one picture, hit
+  texts and sparks blend, swaying plants close to the camera double at their
+  edges. A cut or a frame before it without a 3D scene: the pictures are
+  this frame's own; no 3D scene (2D menus): none. GPU time of a title
+  frame, drawn against generated (RX 9060 XT, a fight on Tulip Festival,
+  2026-12-22; the title and all its extra frames):
+
+  | Picture | 120, drawn | 120, generated | 240, drawn | 240, generated |
+  |---|---|---|---|---|
+  | 1920x1080 | 2.0 ms | 3.4 ms | 3.7 ms | 4.8 ms |
+  | FSR 3, 640x360 to 1920x1080 | 2.7 ms | 3.2 ms | 5.0 ms | 4.0 ms |
+  | FSR 4, 640x360 to 1920x1080 | 4.2 ms | 3.9 ms | 7.9 ms | 4.7 ms |
+  | 2560x1440 | 2.5 ms | 5.1 ms | | |
+  | FSR 3, 1280x720 to 2560x1440 | 3.9 ms | 5.0 ms | | |
+  | FSR 4, 1280x720 to 2560x1440 | 6.3 ms | 6.2 ms | | |
+
+  So at 120 it is no way to save GPU time, except a little with FSR 4; at
+  240 it is one with either upscaler, as a drawn frame pays for the upscaler
+  again and a generated one does not. Its share grows with the output's pixels and hardly shrinks with a simple
+  scene. On a Raphael integrated GPU it takes about 14 ms at 1920x1080, on an Adreno 740 10 to 11 (with GSR 1 from 960x540): too
+  slow, extra frames are left out as with drawn ones, and when a try ten
+  seconds later finds the same, they are drawn for a minute, then a try of 32
+  frames decides again, with twice the rest after each that fails, up to 16
+  minutes (a log line each). Where its context cannot be made or the driver
+  lacks storage image formats they are drawn for the whole run. On the command processor a frame's extra pictures
+  cost 0.6 ms in place of 1.3 to 1.6 at 120, 1.5 in place of 3.3 to 4.1 at
+  240. AMD's machine-learning frame generation (FSR 4, a Windows DLL for the
+  Radeon RX 9000) is not used. Logs: `ttt2: frame generation: <implementation>,
+  ...` at the start, `ttt2: frame generation: off: <why>; extra frames are
+  drawn` or `rests for N minutes: <why>`, every 10 s its frames, GPU time and resets. `tests/framegen_smoke.cpp`
+  checks and times it on a GPU without the game.
+- Upscalers of one picture (`gsr1`, `bilinear`; every system;
+  `upscale_spatial` in `gpu/vulkan/upscale.cpp`, `gpu/vulkan/gsr1.cpp`): in
+  the same slot, with the HUD at the output size, one triangle drawn straight
+  into the TV image in the stretch's place, so that a tiling GPU stores no
+  picture in between. No jitter, no motion vectors, no history, none of FSR's
+  device features, and the title's motion blur is left to the title (it goes
+  off where the main thread or the GPU is late, as without an upscaler). Each
+  drawn extra frame is upscaled on its own. With `extra_frames = fsr` the
+  vectors and the fighters' pass are made as without an upscaler, only while
+  frames are generated, and the TV image is copied before the HUD for the
+  generation. `gsr1` is Qualcomm's Snapdragon GSR 1, its
+  fragment shader as published (`runtime/third_party/snapdragon-gsr`) with a
+  few words of its text changed when it is compiled: Vulkan's GLSL version, its
+  uniform block and edge direction on, and two numbers held inside a half
+  float's range (Qualcomm's precision; on faint edges infinity times 0 would be
+  a broken pixel). Where the driver refuses it, the bilinear stretch with a line
+  saying why. The picture's columns and rows are taken as they come (the
+  title's scene is 640 to 1024 columns wide in a fight, by its load), so the
+  stretch can be larger across than down. On Android an automatic
+  output is 1920x1080 at most, and the swapchain is no larger than that. An
+  Adreno 740 at 680 MHz takes 0.24 ms for GSR 1 into 1920x1080 and 0.09 ms
+  for the bilinear stretch (`tests/gsr1_smoke.cpp`, which also counts pixels
+  further from the bilinear stretch than GSR 1 may go: none). A fight's
+  whole frame there (Tulip Festival, two of the title's fighters, 2026-12-22):
+  7.0 ms at 1280x720, 8.2 at 1920x1080, 6.8 with GSR 1 from 960x540 to
+  1920x1080, 12.0 with FSR 3 between the same sizes (FSR itself 4.3): FSR 3
+  costs such a GPU more than drawing the larger picture. On an Adreno 618,
+  to 1280x720: 18.4 ms native, 17.3 with GSR 1 from 960x540, 16.7 with the
+  bilinear stretch.
 - Android: the command processor and the retirement thread keep to the
   cores that are not the slowest (`host::keep_to_fast_cores`,
   sched_setaffinity; phones' kernels mostly lack the uclamp that
@@ -508,11 +726,13 @@ attachment formats and blend state.
   shaders that also write colour, which Vulkan discards when no colour
   attachment is bound; trimming those outputs would multiply shader
   variants.
-- Frame interpolation (`gpu/vulkan/interpolate.cpp`, default when the
-  primary display or the window's refreshes at 100 Hz or more, exactly
-  (`display::kInterpolationHz`: 99.98 Hz gets 60), unless display.ini says
-  `interpolation = no`, fixed for a run; `TTT2_FPS=60/120/180/240` over
-  both): the title's logic, physics
+- Frame interpolation (`gpu/vulkan/interpolate.cpp`, when display.ini's
+  `frame_rate` is above 60 (60 is the default on computers) and the primary
+  display or the window's is fast enough: it must refresh at 5/6 of the rate
+  or more, exactly (`display::least_refresh`, 100 Hz for 120: 99.98 Hz gets
+  60; 150 for 180, 200 for 240), else the highest lower rate that fits
+  (`display::fitted_rate`); fixed for a run; `TTT2_FPS=60/120/180/240` over
+  both, whatever the display): the title's logic, physics
   and hitboxes stay at 59.94 steps a second; between two of its frames the
   renderer shows K-1 more. The command processor logs each frame (register
   writes and operations with their arguments, nothing the guest can
@@ -560,7 +780,8 @@ attachment formats and blend state.
   fights). Particles whose geometry the CPU rebuilds each frame and the HUD
   move at 60 Hz, and so do models skinned through stream-out: in fights the
   fighters are (point draws that write their skinned vertices), so their
-  extra frames show the real frame's pose. A frame whose swap comes while
+  extra frames show the real frame's pose (frame generation, above, moves
+  them). A frame whose swap comes while
   the GPU has yet to finish the previous frame's images gets no extra
   frames (the previous image stays up through their part of its slot): the
   title learns a frame is done only after its replays, so on a shared or
@@ -605,6 +826,35 @@ attachment formats and blend state.
   the GPU 23.0 -> 19.2 ms a frame, the screen 39.4 -> 43.4 fps. Without storage writes to the swapchain
   the system turns it as before; `TTT2_SYSTEM_TURNS=1` and
   `TTT2_FULL_SWAPCHAIN=1` ask for the old ways.
+- A swapchain that is refused (`gpu/vulkan/swapchain_asks.h`) is asked for
+  again with plainer choices, each kept in the next: not written by a
+  shader (the system turns the image; a compute queue leaves presenting to
+  the rendering queue), as few images as the surface needs (three at
+  least), FIFO. The log has a line for each refusal, and later swapchains
+  begin where one was made. The first ask is the same everywhere. Android's
+  loader makes the images with gralloc, and says VK_ERROR_SURFACE_LOST_KHR
+  where that refuses them: shader writes need the usage GPU_DATA_BUFFER,
+  which its mapper takes with a picture format only from gralloc 4.1, and
+  the loader of Android 14 QPR3 and 15 refuses the swapchain for it (16's
+  goes on). A surface that is really gone (the app in the background) is not
+  asked again: the next one is waited for. With every way refused before
+  the first picture, the Android app ends the game and the launcher says so.
+- The title's motion blur over a jump of its camera: at some hits the title's
+  camera stands near the fighters from one frame to the next without its own
+  word for a cut, and its blur drew a fighter out over half the screen for one
+  frame. The velocity pass of such a frame is left out, with and without an
+  upscaler (`Renderer::blurs_a_jump`, by the upscaler's rule for a cut,
+  `camera_cut.h`).
+- The fighters' skeletons (`title/skinning_wait.cpp`): each frame the title
+  gives every fighter's bones to a worker thread, whose job empties the
+  fighter's matrices and fills them bone by bone; before it draws the scene it
+  waits for these jobs, but asks its other worker, which knows none of them.
+  On the console the job was always done by then. Here its thread can be held
+  up for some milliseconds, and a frame was then drawn with some or all of a
+  fighter's matrices empty or a frame old: the fighter in pieces, and in the
+  next frame the motion blur drew what lay within a metre (its own limit for
+  "put elsewhere") out over the picture. The worker that has the jobs is now
+  waited for as well.
 - Presentation (`gpu/vulkan/present.cpp`) runs on its own thread and on a
   compute queue (AMD's asynchronous compute, `TTT2_PRESENT_BLIT=1` for
   the rendering queue): a present there waits only for its own frame, not
@@ -748,9 +998,443 @@ attachment formats and blend state.
   the same route found all 100 of its pipelines in the cache (6.6 ms in
   all) and stopped
   only where a warm start does. On a desktop (an emptied cache, the record
-  of a run before) the first stage's frame took 61 ms instead of 1.13 s. `TTT2_SHADER_RECORD=0`: the game
+  of a run before) the first stage's frame took 61 ms instead of 1.13 s.
+  With the traced light on it also keeps the light's forms of the shaders and
+  lists of what each stage and each fighter needed ("Traced light", below);
+  `--precompile` makes those too where `TTT2_RT_LIGHT` is set for it.
+  `TTT2_SHADER_RECORD=0`: the game
   neither adds to the record nor uses it; `TTT2_SHADER_WARMUP=1` or `0`:
   Android's background making regardless of the setting.
+
+### Traced light (experimental, off)
+
+display.ini's `ray_tracing = low` or `high` (the launcher's Settings > Display >
+Ray tracing; `TTT2_RT_LIGHT=1` or `2` over it, `0`: off) takes all of the title's own light out
+of a stage and puts light by rays in its place, from the lamps the stage
+shows. It needs ray queries (`VK_KHR_ray_query`, no vendor's extension) and
+the stage's room; where either is missing the title's light stays, whole.
+Without the switch no shader, device feature or draw is another. The room is
+made on the player's PC from the player's own game (a file of one can be given
+for tests: `TTT2_RT_LIGHT_ROOM`; it is never part of the repository).
+
+- **The old light** (`latte/traced_light.cpp`) is found by the form of the
+  title's shaders, not by a list of them: the vertex light (a colour attribute
+  the vertex shader hands on as it is), light maps (a second picture times 2,
+  the one that stays at its edge), what texture slot 11 throws (its own switch
+  for a place beside it), the live shadow (slot 13), the mirror pictures (cube
+  maps), and on fighters the key light, both fills, the shadow's colour and
+  the ambient light from the vertex shader (constant block 8). Painted shadows
+  that are laid over the picture are not drawn. A light added to the picture
+  (a glow, haze) keeps its colour. `TTT2_RT_LIGHT_STRENGTH=0` shows what is
+  left: only what shines by itself. `TTT2_RT_LIGHT_MARK=1` shows where the
+  stage's light came from: blue the room's own, unchanged a field's, magenta
+  a triangle close by, yellow the air, green the stage's people.
+- **The stage's new light** (`gpu/vulkan/ray_light.cpp`): the room's tables
+  hold, for points every few centimetres, how much of each of up to eight
+  lamps arrives there and the light that walls and floor throw on. Before the
+  stage's first draw of a frame our own drawing of the room gives each pixel's
+  triangle; up to three short looks from there (to the chandelier, to one of
+  the other lamps, around) say what the fighters stand in the way of; a filter
+  over those three numbers alone, five pixels wide, on one flat piece, with no
+  older frame in it; then the light, a word a pixel, which the title's shader
+  finds by address where its vertex light was. What is not the room's nearest
+  surface (glass, a leaf's edge) finds its triangle by a ray of 6 cm: the
+  nearest to it that can be seen from there and has points; without one it
+  takes the air's light.
+- **What the title hides** (`gpu/room_light.h`, `ShownMeshes`): walls, flower
+  beds and the front of a house that stand between the camera and the
+  fighters fade away and are then not drawn. Our drawing of the room has to
+  leave them out too, or all that is behind them gets the depth of the thing
+  in the way. Every mesh of the room is known as the title's draw (indices,
+  first vertex, place): one that was in view and was not drawn whole in the
+  last picture is not in our next one. One that moves, or that cannot be told
+  from another of its make, stays. They still throw their shadow into the
+  stored light: they are there, only not shown. The end faces where two
+  pieces of the stage meet have no light at all; they are known at load by
+  lying in one plane and looking at each other (`RoomLight::mark_joints`),
+  and take the air's light when one of the two is hidden.
+- **The fighters' intros** (`gpu/studio.h`) are a stage of their own with
+  no room: a fighter, black, and behind him a wall of LEDs with a moving
+  picture. The title lights him by three lamps that do not know of it, one a
+  white light from behind that stands for the wall. Here the wall is the lamp.
+  Which picture comes is drawn by lot, so it is read off the title's own draw
+  of the wall in each frame: its corners, its sheet of moments, the moment
+  shown. Six lamps have the colours of its six parts, a mesh with those of its
+  128 cells is what mirrors see, and what makes the bright line round a body is
+  the grazing reflection of the wall there, by rays (`tl_graze`). The two lamps
+  in front are where the title has them, now with a size and a shadow. The room
+  is made in code before the first stage's; while an intro is on (the title's
+  entry stage runs, or the wall was drawn in the last frame) it takes the place
+  of the stage's, which stands ready behind it.
+- **The room turns** under the fight (the title circles its camera so): its
+  place comes from the world matrix of any mesh known by its number of indices
+  and first vertex (`RoomLight::marks`). The title draws some of the stage into
+  its shadow map before anything else, so it is this frame's place.
+- **What breaks**: a stage has a list by hand for each of its states
+  (`Hand::broken`; Rosa Flamenco: the hall, and the yard below once the
+  balcony's rail broke). Each is a whole scene with light of its own (the
+  hall is still there above the yard, and its lamps shine out of it), traced
+  one after the other, the second beside the first seconds of the fight. The
+  marks are meshes that only one state has: the draws themselves say which one
+  is lit, from the frame of the break on, and back again at a new round, in a
+  replay or after a position reset. Pictures both have are on the card once.
+  Pieces that fly are in no table: their draws are known by strip and first
+  vertex (`RoomLight::loose`) and stand in the light's way from the next frame
+  on; they have the air's light. Should the second place not be ready, the
+  title's light takes over there, whole, and stays.
+- **The air's light** (what moves is lit by it): a grid of points with nine
+  numbers each for all that comes from around, and a list of the eight
+  strongest lamps a cell. A corner holds every lamp that one of its cells
+  leaves out, and the others take it off their lists there (`share_air()`):
+  none is lost, none counts twice. Where nearly all light comes from one side
+  the nine numbers would say less than nothing on the other: they are flattened
+  just so far that every way keeps four fifths of its light. On some stages the
+  title takes light away where a fighter faces the camera (its settings'
+  "DrakLight"): not under ours (`tl_no_dark`).
+- **Scenery far off** (`RoomLight::kFar`: houses with lit windows, chains of
+  bulbs) keeps the title's own light in the title's shader, and is in the
+  light's way like all else.
+- **Fighters**: before the first one is drawn, our own drawing of the shadow
+  map's casters says which of their triangles is at each pixel; from there go
+  two rays to the chandelier's bulbs, one to another lamp (or the brightest
+  burst of the stage's fireworks, drawn by what each gives there) and two short ones
+  for folds and the floor, once a pixel however much lies over another there,
+  and the same filter evens them out. The title's shaders read the four
+  numbers. The chandelier stands in the key light's place, the light stored
+  for points in the air in one fill light's, the brightest other lamp in the
+  other's; skin, cloth, hair, highlights and rims are the title's formulas.
+  The title has one highlight: it is that of the light, chandelier, other lamp
+  or burst, whose own is the brightest at the pixel.
+- **The stage's people** are in no shadow map of the title's. Its GPU writes
+  their vertices before that map is drawn, in one order; a draw of the scene
+  that reads them tells which writing is whose, and from the next frame on
+  they are casters with the pose of that very frame, and lit as fighters are
+  by one ray of each kind (`ray_people()`; `TTT2_RT_LIGHT_PEOPLE=0`: without).
+- **Hair** has the light at its vertices, worked out by a compute pass and
+  handed on by the vertex shader (`hand_on_light()`): no grain and no filter
+  over its strands. What a shadow caster is (hair or not, how it is culled) is
+  learned from its draw in the scene and used from the next frame on.
+- **Odd materials** are told from the title's shader and the draw, never by a
+  fighter's name. Hair: no ambient light and no highlight strengths of its own
+  (on some stages all of a fighter's parts lack the ambient light). Fur (Kuma,
+  Panda, Roger Jr.): its strands, which the title lights by its key light
+  alone, get all the light. Parts that shine by themselves (lamps on clothes,
+  eyes, blades of light, summons): only the old light's picture and shadow are
+  taken off them. A solid one of 1,000 indices or more is no lamp (Angel Jin's
+  wings; the title's own have 607 at most): it is lit like the body and glows
+  only where its colour is strong. A liquid on the skin (Unknown's): its colour
+  and shine, which ask no light in the title, are lit.
+- **Mirrors**: a ray in the place of the painted cube maps. On the stage one
+  for four pixels, before its draws; on fighters one from the title's own
+  shader, only where the pixel is the one that is seen and the mirror
+  would change it by more than a 64th of white (elsewhere the air's light from
+  that side). Its light is worked
+  out where it ends, without rays of its own.
+- **Beams**: in place of the title's painted cones one for each lamp in the
+  room's list, twelve steps through its cone at half size, as far as its light
+  gets past the room and the fighters. At a pixel it shows as far as the
+  nearest thing there by the title's own depth: hair is in none of our own
+  pictures.
+- **The stage's files** (`gpu/stage_load.cpp`): the room (triangles, places,
+  materials, pictures) and its fireworks are read from the player's own game
+  when the stage of the next fight is decided, on a thread of its own (about
+  a second). `stage_files`
+  reads the formats, `stage_scene` puts a `RoomScene` together, and
+  `gpu/stages/` holds what no file says, a file for each stage: which models
+  a fight shows, which are sky or lamps, where the lamps hang and how strong
+  each kind is. CMake puts the files' functions in one list (`all_hands()`):
+  a new stage is a new file and changes no other. Another version of the
+  files is refused (their number of triangles).
+- **It is made in the load screen** (`title/stage_light.cpp`,
+  `gpu/light_wait.h`). The stage's number stands in the title's mode manager
+  as soon as it is decided: at the stage screen's confirm, or in the load
+  screen's first state in the modes that choose it themselves. That is 2.5 to
+  4.5 s before the title reads the stage's first file (it loads the fighters
+  first), which still says it too. The load screen's picture then stays until
+  the room, the place behind its break and the shaders (next point) are there:
+  it goes on moving, sounds are loaded meanwhile. Measured on an RX 9060 XT:
+  all of it is there 3.5 to 6.3 s after the confirm, and the load screen,
+  which takes 7.3 s anyway, is no longer than before (a player who skips its
+  picture may wait up to a second or two). After 10 s of waiting it ends in
+  any case and the fight begins as it can; nothing waits with the light off, on a stage without one, if it
+  failed, online, or for the same stage again.
+- **The shaders of the coming fight** (`gpu/vulkan/draw.cpp`, "ahead"). The
+  title's shaders in the light's form take the driver 110 ms each, eight times
+  what the title's own take, and a fight's first picture needs 50 to 100. The
+  shaders' record (above) keeps for each stage and each fighter what was drawn
+  with them, shaders and pipelines, the light's forms by the title's shader
+  and what the light knows of the draw. In the load screen all of it is made
+  on as many threads as the processor has but three, and put where the draws
+  look for it. A fighter's lit draws are filed under the fighter, not under the
+  stage they were first seen on, and what every match has (the set of the
+  intros, the shaders that skin fighters) has a list of its own. What neither a
+  list nor the next point names is made
+  together, on the same threads, when the lit scene first asks for it: the
+  draws are left out, and a picture that lacks some is not shown (`together_`,
+  eight pictures at most; what a shown picture already went without does not
+  hold a later one). Arcade decides its next match while the scene of the last
+  one is still drawn: only a scene that begins after that ends the making.
+  Measured, Hall of Judgement with an empty shader
+  cache: the first two pictures took 6.7 s; now 0.18 s with the lists, about
+  2 s without (before the next point).
+- **Fighters and stages nobody played yet** (`title/unseen.cpp`,
+  `Renderer::draw_unseen`). A list can only name what was drawn before. But some
+  two seconds before the first intro all fighters, the intros' set and the whole
+  stage stand in the title's scene, hidden. While the VS picture stays, the
+  title's own render functions are called for the hidden parts, with "visible"
+  answered for them; their commands stand between two markers
+  (`pm4::kHleUnseen`), and the renderer reads from each draw's registers which
+  shaders and pipeline it needs, begins them on its threads and draws nothing.
+  First what the intros show, then the fight. A later draw whose key differs
+  only by what other draws left in the registers finds the shader made here
+  (`plain_key()`; `TTT2_CHECK_SHADERS=1` compares each such pair). Only with the
+  light on (made ready while the test panel's switch has it off, too: it may be
+  turned on in the fight).
+  What is solid also **fades** for a moment: a fighter as the partners change
+  places, and whoever or whatever is too near the camera. The title then draws
+  the same parts blended and without their alpha test, and after a second a
+  fighter counts as glass (`ray_see_through()`): other lit pixel shaders, which
+  no register names beforehand. They are begun along with each solid part's
+  (`unseen_fades_`). Without them the first tag-in of each fighter stopped the
+  picture for 0.1 to 0.6 s.
+  Measured on an RX 9060 XT, four fighters and a stage never played,
+  empty cache: about 137 pipelines in 3.7 to 4.2 s behind the VS picture. In the
+  next match, with other new fighters on another new stage, the second intro
+  began with pictures of 123 and 50 ms (before: 0.9 s), the fight with 42, 174
+  and 80 ms (1.7 s), the partner's first tag-in with 40 ms (0.4 to 1.0 s). Most
+  of an intro's first picture, 0.1 to 0.23 s, is the title setting up hair and
+  cloth, the same with the light off. Not found this way: parts of a stage that
+  appear late, and hit effects.
+- **Skinning has no pixel shader** (`Renderer::no_pixels()`,
+  `latte::without_pixels()`). The fighters are skinned by draws that only write
+  their vertices out. Such a draw's pipeline used to hold the pixel shader that
+  happened to be bound and its inputs, so ten programs became hundreds of
+  pipelines, a new one of 60 to 120 ms at many a tag. Now it holds an empty
+  pixel shader and nothing of other draws; what older notes hold of them is read
+  as that (`ahead_begin()`).
+- **One stage at a time**: the stage decided last, or the first file the title
+  reads of a stage in that
+  list, says that it is wanted. The room of the stage before is let go once
+  it is no longer shown, then the new one is made. A place that exists in
+  another dress as well (`Hand::twins`) would be taken for this one by its
+  marks: once the twin's files were read, the title's light is on.
+- **What the card may read, and how long.** The tables name memory by address:
+  the room's, but also the title's own (fighters' vertices in the stream-out
+  buffers in video memory, their pictures), which goes in the menus after a
+  fight. So: (1) the structures of what moves and their tables count for the
+  pass they were built in and no other (`ray::ThisPass`, `ray_structure()`).
+  The pass in which a stage's mark is seen first builds none, the light being
+  off when its shadow map was drawn: nothing stands in the light's way that
+  once. The title's shadow picture is filled by rays in such a pass alone
+  too (`ray_missing()`): with the light off the title draws it itself. An
+  extra frame uses what was noted in its own frame, or the title's light. (2) Who gives back a buffer or a picture the tables may name says so
+  first (`ray_let_go()`, `picture_gone()`). (3) A room goes after the last
+  submission noted in one of its frames' tables; every pass and lit draw notes
+  its own there (`light_free()` waits for it, whoever calls). A field's tiles
+  are named by the structure of what moves too, before the light of that pass
+  is certain: it waits for the rays' last submission as well.
+  `TTT2_CHECK_ADDRESSES=1` proves it at each submission
+  (`gpu/vulkan/memory_watch.h`): an address in the tables that lies in no
+  living buffer, or a structure that is gone, ends the program before the card
+  sees it. `2`, on a processor's driver: what was given back cannot be read at
+  all. A new build that changes any of this first plays two lit fights in one
+  session that way: one fight alone never has anything old to read.
+  On the processor's driver with `TTT2_SHADOWS=1`: stream-out buffers in video
+  memory, as on a graphics card; without it they do not exist there, and
+  nothing of theirs can be missed (`TTT2_RT_LIGHT_QUICK=2`: a very rough room,
+  there before the fight begins; `TTT2_TEST_EXTRA_FRAMES_ALWAYS=1` with
+  `TTT2_FPS=120`: every extra frame drawn, however slow).
+- **Outdoors** (`Hand::sun`): the sun is the first lamp, 10 km off, its bulbs
+  places on its disc, so all that is said of the chandelier here holds for
+  it. The sky gives the light of its own picture times three numbers.
+  `TTT2_RT_LIGHT_SUN=<heading>,<height>[,<strength>]` tries another sun.
+  Leaves, petals and flat pictures of people (`RoomLight::kThin`) let through
+  most of the light on their other side. Where vertex colours are paint, not
+  light alone (`kPainted`), their hue stays.
+- **What stages outdoors have in common** (`stage::Hand`'s lists, all empty for
+  a stage that has none of it). By day nothing shines for having no light of
+  the title's but the sky and what `shining` names; the picture of such a
+  part is lit where its shader reads it. The less of the sky gets to a point,
+  the more ways the last turn of the tracing takes from there (up to 16 times
+  as many): through a gap few of them find it, and what they find lies on the
+  ground as blotches and as steps from triangle to triangle. `sky_colour` says
+  how much of a painted sky's colour counts, in the light and in what stone and
+  metal mirror (water shows the sky as it is painted). A way up that meets nothing brings the sky's
+  colour low down, not black. `shades`: light and shadow painted on layers of
+  their own are not drawn, however small (known by strip and first vertex).
+  `sheets`: one of many pictures on a sheet stands for all. `bodies`: flat
+  trees and people have the normals of something round. `water` mirrors, is
+  the surface one sees, and stops no lamp's ray. Its mirror ray asks for the
+  holes in the pictures of trees, the title's own waves move what it found,
+  and the sun is a soft glint in it. `cloth`: an awning lets a third of the light
+  on its other side through, in its own colour, and its two sheets count as
+  one. What comes through a leaf also counts where light is gathered from
+  it (a lamp's glass does not: that is in the lamp's own numbers).
+  `lids` and `under_lids`: ground under a model that the title may hide
+  before its camera has its light worked out as if that was not there, but
+  only where the lid is right over it, and without that lid's whole model
+  alone: another wall that may be hidden some other time still stands then.
+  The side of a hole under a lid counts as ground under it. A wall in both
+  lists has its light where it lies inside another such wall worked out as if
+  that one was gone: its end is seen when the title hides the other.
+  So is an upright face of an under_lids part that is never hidden, inside the
+  thick corner of a wall that is. Far parts keep the title's picture and
+  the picture it mirrors. A layer blended over the ground takes the light of
+  that ground at its pixel. Still parts that the title gives a key light of
+  its own, as people have, take the room's light with the title's relief.
+  `plain_mirrors`: the title raises what a surface mirrors to a power, made
+  for small painted pictures; a real sky would turn deep blue by that, so it
+  is undone before.
+  Water that is `painted` as well keeps its darkness, not its hue alone (a
+  puddle, a dark river), also where that stands in its light map. `clear`
+  water has its bed lit through it. The title's own pond water mirrors by a
+  small flat picture of the sky and the fighters: the traced mirror is laid
+  over what the title makes of the water's body, by Fresnel's share for water
+  (the title's own share of it is next to nothing). Ice reads its mirror picture twice, once for what is behind it:
+  that gets a ray of its own. Glass and wet films are not in the picture of the
+  room's nearest surfaces: such a part sends its mirror ray itself.
+  `bright_mirrors` (Strategic Space): the title adds what a surface mirrors as
+  the screen shows it, which washes out a bright room. Its program runs once
+  without the mirror and once with it, and the difference goes on as light;
+  a sheet of glass mirrors by its angle, both sides; a crack laid over the
+  floor, whose mask is the floor's at other places, mirrors nothing and keeps the dark of its
+  vertices.
+- **Under clouds, in a cave** (`Hand::overcast`, `shown`, `curtains`): with no
+  sun the first lamp shines from a ball of its own, and all else is as on
+  other stages outdoors. Where far more light falls on one part of a place
+  than on another, light and picture multiplied as the screen shows them would
+  leave the dim part black: there the light is worked out as it is
+  (`throws` 2.2) and shown to the power `shown` (1 / 2.2), and the `eye` is
+  open so many times as long as the camera is lower than a height (`above`:
+  else, over the same place); it closes at once and opens at once, or (`slow`) by
+  6 % a picture, so that what falls through the sun into a dark hall is not
+  burnt. A light's ray goes
+  on past a one-sided sheet of the mesh it left (made for a curtain's folds);
+  not where a wall is one sheet of rock with the day behind it.
+  A sheet of sky the title adds to the sky behind it is a hole in that. A
+  first lamp as large as a house (the open top of a shaft) reaches every
+  triangle's list, as the sun does.
+- **Lamps the title says little of**: `glows` is what a part throws whose
+  whole face is a lamp, a ceiling of light; a lamp that is `flush` stands for
+  a share of such a part and has no spot of its own in a mirror. `flares` are
+  fires the title plays from a sheet of their moments: each has a share of its
+  own like a burst of fireworks, and gives the light of the moment the title's
+  draw shows. `pulses` are colours the title changes all the time (a material's:
+  the pixel block 8, row 10): the glows that follow one have a share of their
+  own, by rays that meet them, and one of their draws says the colour of now.
+  `dull_lamps` are lit ones it draws no
+  brighter than a wall, `lit` names one burning piece of a part by its place.
+- **Lights that move**: `passings` are a train's lit windows, a row of bursts
+  along its way, each so bright as much of the train is before it; the draws
+  of its cars say how far it has come. `thrown` makes a lamp of the picture
+  the title throws over a place from texture slot 11: place and way come out
+  of the title's own matrix, one ray a pixel asks whether a fighter is in its
+  way. `rides`: a second body that goes past the first one for ever (a hotel
+  round a lift). It is parked 2 km below it in the same room, so that a place
+  says which body it belongs to; rays from what stands ask it too, where it is
+  now, or while the room is made at any moment of the ride. A lamp's `reaches`
+  and `haze` are how far its beam shows and how strongly.
+  Ours come once a pass wherever a place has such lamps: in place of the
+  first painted one, else right before the finished scene is read.
+- **Which picture it is** (`gpu/picture_time.h`): the swap raises the number
+  of the picture, and only then are the extra frames of the one that ended
+  drawn. All that the light remembers from picture to picture is noted by the
+  title's pictures alone, under `picture_time().picture`; an extra frame
+  leaves nothing behind (`light_pass(over)`). What moves is known one picture
+  late: `Followed` has it a step on for a title's picture, between the last
+  two for an extra frame, and what stands in the stage is followed there, as
+  the stage turns with the fight. `TTT2_RT_STATS` says how far off that was.
+  A train is forgotten when its stage begins anew, and when none of its cars
+  is drawn where the camera would see them (`PassedBy`).
+- **Arctic Dream's deep snow** (`deep_snow`, `gpu/deep_snow.h`) is no part of
+  the stage's files: its blocks are known by their draws, lit as ground, and
+  stand among what moves, one picture late, with normals of our own. The ice
+  under it sends its own mirror rays (`field_mirrors`), but not while the snow
+  lies on it.
+- **Faults of the files**: a model that is another's mirror kept its normals:
+  the reader turns those of one-sided parts that look into the wall. `faces`
+  names flat things whose corners have the direction of another side. Triangles
+  so far off that they have light at their corners alone share it with those
+  they meet there (`join_corners()`), or their few rays show as a chequer.
+- **A slip in a list** (a part the files have not, one no state of the stage
+  shows, one of a kind the list can do nothing with) is said when the stage is
+  loaded (`stage::slips`): the light works without it, and nobody would know.
+- **What stays the title's**: `as_is` parts go on with the title's light and are
+  no part of the room (paper lanterns that fly, puppets before a lit sheet). A
+  skinned one has no vertex the title keeps where its file has it: it is known
+  by its first rows of colours and coordinates.
+  The sky's small parts, a moon on four corners, keep their look too.
+- **Which mark is sure**: one is known by its indices and first vertex. What
+  the stage draws at a second place as well is no mark (`only_sure()`), and a
+  list that names nothing else is said by the loader.
+- **Which state a stage is in**: what one state alone shows are its `marks`.
+  A floor of equal tiles without end (`repeats`) has one of them for a mark:
+  the one the eye stands over says where the stage is.
+  Single parts too small for that can be named (`mark_parts`), and where a wall
+  only goes and nothing new is shown, the pieces that fly off it say so
+  (`torn`). Where they flew before the light of that state was there, it comes
+  as soon as it is; where nobody saw them, the wall's own marks do, missed in
+  eight pictures running (one that fades before the camera is not missed) while
+  camera and fight are on the same side of it.
+  Where none of them is in the title's shadow picture, `stands` names what
+  both states show: that says where the stage stands before the first fighter,
+  and the marks among the scene's own draws still say which state it is. What
+  is drawn before them has the light of the state before, for one picture;
+  where the title changes its set of settings in that picture as well,
+  `settings` names a number of it, and nothing is late.
+- **Ground that repeats and what moves** (`RoomLight::Field`): on such a stage
+  the scenery goes and turns with the fight, only the ground's tiles stand
+  still in the world, each where it is the nearest to the fight. No light can
+  be stored for them. Each tile, and each part that goes its own way (sails, a
+  train), has a structure of its own among what moves, is drawn and asked by
+  rays like the fighters, and its finished light goes to the title's shader a
+  word a pixel. Tulips the title fades before its camera are not in that
+  drawing, only in the light's way.
+- **The light that stands still** (`gpu/vulkan/room_tracer.cpp`) is then
+  traced on the player's card: which lamps reach each triangle, how much of
+  each arrives at each point (finer points where a lamp's shadow has its
+  edge), three turns of light thrown on, the same for the bursts by the same
+  rays, and the light in the air. Two and a half seconds on an RX 9060 XT, so
+  nothing of it is kept on disk. It goes to a second compute queue in pieces
+  of some 4 ms, or to the drawing queue with pauses where the device has no
+  other, and the finished room is brought to the card by the same thread: no
+  frame waits for it. Until then, and if any of it fails (one line in the
+  log), the stage has the title's light. A room that is ready only when
+  a fight has gone on for a second waits for the next one: no fight changes
+  its light in the middle. The place behind a break comes after the room; if
+  something broke before it was ready, or there is no memory for it, that
+  place has the title's light, and gets the new one where the scene ends or
+  its camera jumps. Tests: `TTT2_RT_LIGHT_LATER=<ms>` holds it back,
+  `TTT2_RT_LIGHT_REFUSE=<n>` refuses the n-th memory for it (0: that for what
+  stays), `TTT2_VIDEO_MEMORY=<MiB>` lets the card seem smaller.
+  `TTT2_RT_LIGHT_QUICK=1` makes a rough
+  room, for a processor's driver.
+- **Fireworks** (`gpu/stage_fireworks.cpp`): the bursts that burn at the
+  stage's clock, no others. Each has a share of its own at every point of the
+  room and of the air, multiplied by what it gives at that moment. Fighters
+  shade each other from them, but throw no shadow into the room in their light.
+- **The title's motion blur over a jump of its camera**: at some hits the
+  title's camera stands near the fighters from one frame to the next, and its
+  blur, which knows no cut there, draws a fighter out over half the screen
+  for one frame (so does the game without the light). While the new light is
+  shown, the velocity pass of such a frame is left out
+  (`Renderer::blurs_a_jump`, by the upscaler's rule for a cut, `camera_cut.h`).
+  `TTT2_STRETCH_BLUR=1` leaves it in.
+- Every number that leads behind an address is held inside its table, the
+  file is checked whole when it is read (`gpu/room_light.cpp`), each ray is
+  looked at before it is sent, each loop ends.
+
+- The title adds pictures for the air in its lamps' light. A short list by hand
+  in the room says which: painted beams go, haze and dust take the light that
+  is at their place now.
+
+`TTT2_RT_STATS=1` prints what the passes and the fighters' draws take on the
+GPU; `TTT2_RT_LIGHT_RAYS` and `TTT2_RT_LIGHT_OPTIONS` (1
+rays for close shade, 2 for the lamps besides the first) change them for a
+test, `TTT2_RT_LIGHT_BURSTS` the fireworks' strength, and `TTT2_RENDER_SCALE`
+draws at a size no setting has. The whole game runs on Mesa's processor driver (`VK_DRIVER_FILES` with lavapipe's file, about two
+frames a second in a fight): a new build of this starts there, with the
+validation layer, before it sees a graphics card.
 
 ## Presentation on a computer
 
@@ -1391,6 +2075,46 @@ the buttons of the frame they are read in, and Practice's bars still
 delay as they say. The game logs `ttt2: input delay: 0 frames in place of
 the game's 2` when a mode first asks; `TTT2_TRACE_INPUT_DELAY=1` logs each
 delay the queues get.
+
+## Arctic Dream's deep snow
+
+Arctic Dream (Finland) has snow on the ground that the fighters push down
+as they move through it and that fills in again behind them. The Wii U game
+keeps all that runs it (`title/snow_field.cpp`): the update each frame
+(`sub_083F8B54`, handing the blocks to its SnowField360 worker threads), the
+draw (`sub_08381DEC`) and the stage's SnowfieldSettings. Its setup
+(`sub_08381794`, special 5) has nothing where the snow's blocks are built:
+after laying out its memory it loops over the 6 x 6 blocks and gives up at
+the first, so the snow is off on a Wii U too. The port keeps that loop from
+running (the grid's rows, `*0x109188CC`, read as 0 for it) and builds the
+blocks itself before the worker threads start (`sub_083F8B34`), with the
+title's own mesh (`sub_04FA4050`, three buffers), cell pool
+(`sub_083F90B8`) and draw settings (`sub_04FA3414`): 14 x 14 cells of
+3000-unit blocks (the sizes from `0x109188AC`-`0x109188D4`), each vertex's
+snow, the cells' corners and bounds. The title's draw of such a mesh
+(`sub_04FA3018`) draws only meshes without indices, of 48-byte vertices
+(position, colour, texture coordinates twice), and the update writes
+64-byte vertices with indices: while a block is drawn (`sub_083F8BB4`) its
+mesh has, in place of the buffer drawn, those vertices as one triangle strip
+over its cells (`+208` = 0; 2 would be quads), or, for a block at rest
+(every vertex as high and coloured as the others), one quad, from the
+default heap (the meshes and the update's jobs, `+19448`, come out of the
+title's graphics heap, which has no room for more). The draw takes room in
+the renderer's buffer for the frame, which the game's other draws share:
+drawn as quads, 50 KB a block, some 20 blocks in a wide shot filled it and
+the game stopped at an assertion (`sub_089B8100`) in the next draw that
+asked. The snow is drawn 4 units above where it lies: far out, the stage's
+own flat snow lies where the snow does at rest, and the two took turns in
+front. The blocks' meshes have the picture of the stage's own snow
+(`0x10020148`), read at all its sizes (`sub_04FA543C`, which the title gives
+the full size alone): a mesh without a picture is drawn with the one the
+draw before it used, and that was the ice of a piece broken off the ground
+where a fighter had just landed.
+The update runs on the draw's thread. display.ini's `deep_snow = no`
+(the launcher's Settings > Display > Deep snow; Android's default, and its
+Low and Medium graphics) or `TTT2_DEEP_SNOW=0` leaves the snow off
+(`TTT2_DEEP_SNOW=1` turns it on over the file); `TTT2_TRACE_SNOW=1` logs
+the blocks built and, every 300 frames, the blocks drawn.
 
 ## Jin's transformation
 
@@ -2588,7 +3312,10 @@ stance's open left hand).
 fighter's moveset is readable only once the game has loaded it, so the game
 runs, unseen and untouched: Proton inside gamescope's headless backend, its
 sound sent to a silent sink of its own (it does not start without an audio
-device). A small Windows program built with MinGW runs in the game's prefix
+device). `ttt2char/hidden.py` says which programs those are: the player's own
+gamescope and `pactl`, else the gamescope the launcher names in
+`$TTT2_GAMESCOPE` and `ttt2char/pulse.py`, which sends PulseAudio's three
+requests (load, list and unload a module) through the system's `libpulse.so.0`. A small Windows program built with MinGW runs in the game's prefix
 (served over a localhost socket that wants a per-run secret: Proton's
 launcher passes no stdin or stdout on). It asks Steam, as the game does,
 which DLC the player owns (only owned fighters are dumped), and it calls
@@ -2945,7 +3672,8 @@ sets, as it does for Tekken 8's 49.
 Launcher" ("Ultimate Launcher" up to 0.8.0), released as an AppImage and a
 Windows `.exe`. Nothing derived from the game may be shipped, so the game
 program is built on the player's PC from their own `.wua`, by the tools this
-build uses and the system's C++ compiler (the kit, below; on Windows Set Up
+build uses and a C++ compiler: the AppImage's own, or the system's in a build
+from source (the kit, below; on Windows Set Up
 Game builds the project itself with a pinned LLVM-MinGW,
 `launcher/windows/setup_game.py`).
 
@@ -2975,13 +3703,40 @@ Game builds the project itself with a pinned LLVM-MinGW,
   code (the tables of `cafe/generated.h`, no entries, and the `sub_*`
   functions it calls or hooks, by name only): the kit build links it with
   `kit.ini`'s lines and starts it before it writes them.
+- **The AppImage's kit** has its own compiler and libraries, for systems
+  that have neither (SteamOS, Fedora Atomic). `tools/linux/toolchain.sh`
+  builds Clang and LLD as one program (the phone's LLVM, its version pinned
+  in `tools/android/toolchain.sh`) with libc++, libunwind and compiler-rt,
+  against Debian 12's glibc 2.36 (`tools/linux/debian.py`, packages pinned by
+  SHA-256), and puts glibc's headers, start files and libraries beside them:
+  a folder that works wherever it lies, since Clang looks for its sysroot and
+  C++ library from its own place, and that holds no links (`clang++` and
+  `ld.lld` are scripts that start `llvm` as these), for a `.tar.gz` unpacked
+  on exFAT. That Clang is built twice, as distributions and LLVM build theirs:
+  a first one with counters compiles files of the form cafe-recomp writes
+  (`tools/linux/training.py` makes them up: random functions, nothing of the
+  game's, so GitHub can do it too), and the second is optimised for those
+  counts (PGO) and as one whole (ThinLTO). It is still for any x86-64 or ARM64
+  processor, and only how fast it compiles changes. One made for another kind
+  of processor than the PC's goes without the counts.
+  `tools/linux/kit.sh` builds SDL 3 (with the
+  launcher's options), shaderc, OpenSSL, zstd and zlib as archives with it,
+  then `ttt2_kit` with `TTT2_LINUX_KIT` and `cmake/toolchain-linux-kit.cmake`.
+  Its `kit.ini` names the compiler (`compiler`) and no `libraries`: the game
+  program needs glibc 2.36 and `libvulkan.so.1` and nothing else, and libc++
+  is hidden in it, as the graphics driver brings libstdc++ into the same
+  process. `ttt2-build` takes that compiler whatever the PC has (`$CXX` too);
+  `--compiler` or `$TTT2_COMPILER` names another, which compiles against the
+  kit's C and C++ libraries (`chosen`) while the kit's links. The launcher's
+  own build installs that kit as it is (`TTT2_READY_KIT`, `make_appimage.sh
+  --kit`).
 - **`ttt2-build check|install|update`** checks the game's
   `code/Tekken.rpx` (the v16 hash; the update over the base game, as
   `wua.cpp` reads it), the processor (x86-64-v3; on ARM64 any, and whether
   the kernel can switch x86-64's memory order on, asked in a child process
   with `PR_SET_MEM_MODEL`; `TTT2_MEMORY_ORDER=software` builds as if it
   could not), that cafe-recomp starts,
-  a compiler (`--compiler`, `$CXX`, else `clang++`, `clang++-N`, `g++`,
+  a compiler (in a kit without its own: `--compiler`, `$CXX`, else `clang++`, `clang++-N`, `g++`,
   `g++-N`; one that says it is a compiler tried already is skipped, so each
   of ccache's links counts; each tried on a file that needs guaranteed tail
   calls and links C++ with libstdc++), the libraries, then the stub linked
@@ -3210,6 +3965,19 @@ Game builds the project itself with a pinned LLVM-MinGW,
   Fist Launcher.cmd`, old test builds) `main.py` builds the launcher with the
   compiler Set Up Game uses, into `%LOCALAPPDATA%\TTT2Ultimate\launcher-build`
   when its inputs changed, and starts it (`build_launcher.py`).
+- **The processor on Windows**: the launcher asks it once as it starts (cpuid,
+  and XCR0 for whether Windows keeps AVX's registers;
+  `runtime/src/host/x86_features.h`, whose table of x86-64-v3's features Linux's
+  check reads `/proc/cpuinfo` by too) and refuses, naming what is missing, every
+  task that builds or runs the game program (`LauncherModel::processor_refused`),
+  Set Up before it asks for the archive. A build there runs to its end, and
+  then its checks stop with an illegal instruction (#185). A worker started
+  without the launcher, and the project ZIP before its launcher's tools are
+  downloaded, ask Windows instead (`setup_game.validate_processor`:
+  `GetEnabledXStateFeatures`, and `IsProcessorFeaturePresent` for AVX2, which
+  answers no on Windows before 10 2004 whatever the processor has and is not
+  asked there). The game program asks the processor itself first thing in
+  `main`, on every x86-64 system: it may have been built on another PC.
 - **What launchers up to 0.8.0 rely on** when they update to a newer one, so
   it stays: a release tagged `v<version>` with one `x86_64` `.AppImage` and one
   `x86_64` `.exe` (they pass over the `aarch64` `.AppImage` beside them; an
@@ -3222,13 +3990,28 @@ Game builds the project itself with a pinned LLVM-MinGW,
   the app id `io.github.petexy.TekkenTag2UltimateEdition` (the bus name, the
   menu entry, the icon).
 
-**The AppImage**: `launcher/appimage/make_appimage.sh OUTPUT BUILD_DIR`
+**The importer's own programs** (`tools/linux/importer_tools.sh`, given to
+`make_appimage.sh` with `--importer-tools`): `usr/lib/ttt2/python` (`find_python`
+takes it before the system's) and `usr/lib/ttt2/tools/gamescope`, beside the
+kit. `importer_environment` names that gamescope to the importer, and keeps
+the player's `PYTHONPATH`, `PYTHONHOME` and own packages from that Python (no
+other). gamescope has everything but the C and C++ runtimes built in and
+shows none of it: it loads the system's Vulkan driver, which brings libraries
+of the same names (libwayland-client, libxcb, libdrm) and must get the
+system's. It finds nothing through the environment, so that what it starts,
+Proton and the game, inherits nothing of the AppImage's. `gamescope.patch`
+takes out what only its other backends use (libinput, libudev, libdecor),
+lets it build with GCC 12's libstdc++, and has it find `gamescopereaper`
+beside itself. Python's modules are compiled ahead (unchecked `.pyc` files:
+the AppImage is read-only, and compiling them at each start took 0.45 s).
+
+**The AppImage**: `launcher/appimage/make_appimage.sh --kit KIT --importer-tools TOOLS OUTPUT BUILD_DIR`
 configures BUILD_DIR afresh (a folder of its own: it refuses another build
 folder) for Release with Clang and Ninja, with
 `TTT2_LAUNCHER_BUILD_TREE_PATHS=OFF`, without `TTT2_GENERATED_DIR` and
 `TTT2_RPX`, and with `-ffile-prefix-map` so that the source paths the
-runtime's messages name are relative; it builds `ttt2-launcher` and
-`ttt2_kit`, installs them with `cmake --install --prefix AppDir/usr --strip`,
+runtime's messages name are relative; it builds `ttt2-launcher` (and
+`ttt2_kit` without `--kit`), installs it with the kit with `cmake --install --prefix AppDir/usr --strip`,
 refuses an AppDir holding anything but the launcher, the kit, the importer's
 scripts and C sources (and checks that what a Tekken 8 import needs is there), the desktop entry, the icon and
 the license texts of what is built in, `usr/share/licenses/ttt2-launcher` (nothing of the game, no tests, no
@@ -3249,8 +4032,10 @@ refuses an AppDir with any file marked above the baseline. Nor may any
 file hold an AVX-512 instruction: such a system's own static libraries are
 compiled for its processor (the kit's programs once linked CachyOS's
 x86-64-v4 `libstdc++.a` and `libgcc_eh.a`, and a Steam Deck stopped them at
-start-up with SIGILL, "exit code 132"), so the kit's programs use the
-system's libstdc++, like the launcher. On ARM64 the check is instead that
+start-up with SIGILL, "exit code 132"), so without `--kit` the kit's
+programs use the system's libstdc++, like the launcher. (`kit.sh`'s kit
+holds nothing of that system. Its OpenSSL has AVX-512 code that only a
+processor with it runs, so it is left out of this check.) On ARM64 the check is instead that
 every segment is aligned to 64 KiB, the largest page a kernel there may
 have: a program linked for 4 KiB pages does not start on Asahi Linux's
 16 KiB ones. cafe-recomp is C++23: GCC 16's
@@ -3264,18 +4049,14 @@ calls to versions up to 2.39. The script refuses (`release_checks.sh`)
 any of the programs, and the game program as the kit links it
 (`kit_check`), that needs a newer glibc or libstdc++ than Ubuntu 24.04 has
 (2.39, GCC 14's), or a library the launcher must not need, and a launcher
-whose `--version`, without a display, is not `ttt2-launcher <version>`. The game
-program needs glibc 2.38 and GCC 13.2's (`kit.ini`'s `needs`); the
-kit's programs need libstdc++ (as the launcher), libcrypto 3, zstd and zlib,
+whose `--version`, without a display, is not `ttt2-launcher <version>`. With
+`--kit` the kit's programs need glibc 2.36 and nothing else, the game program
+`libvulkan.so.1` too, which `kit.sh` checks. Without it the game program needs
+glibc 2.38 and GCC 13.2's libstdc++ (`kit.ini`'s `needs`), and the
+kit's programs libstdc++ (as the launcher), libcrypto 3, zstd and zlib,
 which such distributions all have. (GCC 16's libstdc++ exports std::string's C++20 members, so a
 call to one that is not inlined makes a program need it: `install.cpp`
-calls string_view's.) It is about 6.5 MB.
-
-Still to do for an AppImage for any distribution: ship SDL 3 (Ubuntu 24.04
-has none; any 3.2 or newer will do) and shaderc in the kit for the game
-program (link those, copy them to `<install>/lib/` with a mark that
-uninstall then deletes it by, as it leaves any `lib/` alone now, and add an
-`$ORIGIN/lib` rpath). The player's compiler cannot be bundled.
+calls string_view's.)
 
 **The Windows `.exe`**: `launcher/windows/make_launcher_exe.py OUTPUT`
 cross-builds the same program with MinGW-w64 (`TTT2_LAUNCHER_ONLY`, SDL 3
@@ -3497,12 +4278,28 @@ the same file into its core, so what its Settings write is what the game
 reads), so a change applies at the next start. It is one `name = value`
 per line, `#` starting a comment as in keyboard.ini: `fullscreen = yes` or
 `no` (default no; fullscreen keeps the desktop's mode), `resolution =
-auto`, `1280x720`, `1920x1080`, `2560x1440`, `3840x2160` or `5120x2880`
-(the render scale 1, 1.5, 2, 3 or 4; default auto, the scale that covers
-the primary display's height in pixels) and `interpolation = yes` or `no`
-(default yes: 120 frames a second when the primary display or the one the
-window opens on refreshes at 100 Hz or more, compared exactly, 60 below;
-no: 60 always) and `input_delay = yes` or `no` (default no: fighters act on
+auto`, `640x360`, `854x480`, `960x540`, `1280x720`, `1920x1080`,
+`2560x1440`, `3840x2160` or `5120x2880` (the render scale 0.5, 2/3, 0.75,
+1, 1.5, 2, 3 or 4; default auto, the scale that covers the primary
+display's height in pixels; the launcher lists them all on computers,
+and Automatic, 640x360, 960x540 and 1280x720 to 2560x1440 on Android) and
+`upscaler = off`, `bilinear`, `gsr1`, `fsr3` or `fsr4` (default off: the
+game shows what it draws; on, a smooth stretch, Snapdragon GSR 1 or AMD's
+FidelityFX Super Resolution makes the picture at `upscale_to`'s size from the
+one drawn at `resolution`; FSR on computers only, Android reads it as off) and `upscale_to = auto`, `1280x720`, `1920x1080`,
+`2560x1440`, `3840x2160` or `5120x2880` (default auto: the display's
+height over 720 exactly, so 1.5 on 1080p; with the upscaler on,
+`resolution = auto` is half of it and the game never draws larger than it
+shows; the window takes this size) and `sharpness = 0` to `100` (percent,
+default 50: FSR's RCAS sharpening, 0 none; the other upscalers do not read it) and `frame_rate = 60`, `120`,
+`180` or `240` (default 60; Android 120, and a higher one reads as 120
+there: frames shown a second, fitted to the primary display or the one the
+window opens on, whichever is faster, by `display::fitted_rate`) with
+`interpolation = yes` or `no` beside it (what versions before 0.11.0 have
+in its place: written yes above 60, read as 120 or 60 only where there is
+no `frame_rate`, so a choice saved before stays) and `extra_frames = drawn` or `fsr` (default drawn: the frames
+between are the title's drawn again; fsr: AMD FSR 3 frame generation makes them,
+computers only) and `input_delay = yes` or `no` (default no: fighters act on
 a button in the frame the game reads it; yes: two frames later, as the Wii
 U game does; see [Input delay](#input-delay)), `async_shaders = yes` or
 `no` (default no; yes: shaders compile in the background and what is seen
@@ -3511,22 +4308,86 @@ yes` or `no` (default yes: the launcher runs `ttt2 --precompile`
 before it starts the game) and `picture = fill` or `16:9` (default fill:
 [the picture fills a screen of another shape](#the-pictures-shape-no-black-bars))
 and `fighter_detail = full` or `reduced` (default full, on Android reduced:
-the added fighters' detail, under [Added fighters](#added-fighters)).
+the added fighters' detail, under [Added fighters](#added-fighters)) and
+`deep_snow = yes` or `no` (default yes, on Android no: [Arctic Dream's deep
+snow](#arctic-dreams-deep-snow); the launcher's Android Graphics turn it on
+at High only), `dlss5 = on` or `off` (default off: [DLSS 5](#dlss-5)) and `ray_tracing = off`, `low` or `high` (default
+off: [traced light](#traced-light-experimental-off)). `--dlss5-check` answers for both: `rays` is 1 where the card has all
+the light needs (`vk::ray_light_lacks`), else 0 with the first thing missing in `rays_lack`; the launcher greys its Ray
+tracing row with it (`Caps::ray_tracing`: Windows and Linux on x86-64, and Android; `ray_tracing_row` in
+`launcher/model/settings.cpp`). The Android app has no game program to run for an answer: its GPU check asks each driver
+the same list of needs (`gpu/vulkan/ray_needs.h`, the one the game asks) and writes "Ray tracing on DEVICE: yes" or "...:
+no, it lacks WHAT" for each; the launcher reads the line of the driver the game takes (`gpu_report_answer` in
+`launcher/model/facts.cpp`) and has the check run again when its report is from another version of the app or of another
+choice of driver (`gpu_report_current`). Only a game of this launcher's build is taken to know the setting, as on
+computers. The launcher's Android Graphics leave it as it is.
+<a id="dlss-5"></a>**DLSS 5.** `dlss5 = on` (default off; computers only) turns neural rendering on, on x86-64 Linux and
+Windows with RDNA 4 (AMD Radeon RX 9000 series). Nothing of it is in this repository or a release but our plugin's source
+(`plugins/nr`): the launcher builds that on the player's PC from DLSSNR-AMD's source (MIT), which it fetches, and has
+the network's model files made from the player's own `nvngx_dlssnr.dll`. The folder is `$XDG_DATA_HOME/ttt2/dlss5`,
+`%LOCALAPPDATA%\TTT2Ultimate\dlss5` on Windows (`TTT2_DLSS5_DIR` for another): the plugin, `root/` (SPIR-V, tables),
+`model/`, and `dlss5.json` with the plugin's interface version and every file's size and SHA-256. `gpu/dlss5.h` checks, in
+this order: the card (vendor and architecture by PCI's numbers and the name, before the driver is asked for anything of
+the network's), the driver's version (AMD Software 25.10.2, Mesa 26.2), its extensions; no `starting.txt`; the
+manifest and the files. `starting.txt` is written before the plugin is loaded and removed after 300 frames the GPU has
+finished, at a normal end, and when DLSS 5 goes off for a reason: found at a start, the start before crashed, and DLSS 5
+stays off until the launcher (or the player) deletes the file. Whatever fails, the game runs without it and says why in
+one line, `ttt2: dlss5: off: ...`. `ttt2 --dlss5-check` prints card, driver, reason and the folder's state as one line of
+JSON, for the launcher; `ttt2 --dlss5-prepare` makes the network once without the game, so that the driver's compiling of
+its shaders (15 to 30 s with Mesa on Linux, 70 s for the Windows ones with Mesa under Wine; not measured with AMD's driver)
+does not hold up the first start. While it is on: without an upscaler FSR 3 runs at the drawn size, for the edges; extra
+frames only generated (`extra_frames = fsr`), with drawn ones chosen 60 a second. The launcher's side
+(`tools/characters/get_dlss5.py`, `ttt2char/dlss5.py`; on Windows `setup_game.py`'s `get_dlss5`, worker `dlss5`) pins
+the engine's archive, glslang, the two DLL versions and the network's files in `ttt2char/dlss5.lock.json`; `recipe` in
+`dlss5.json`, the SHA-256 of that file and the plugin's sources, tells the launcher when to offer Update Neural Rendering.
+Remove Neural Rendering and Remove FSR 4 delete it again in the launcher's own process (`remove_made` in
+`launcher/core/made_files.cpp`, on both systems): the names each Get gives its files and those below `root/` and `model/`
+that `dlss5.json` lists, what killed runs left, the cache folder's `dlss5` or `fsr4` and the plugin's `nr`, and each folder
+once it is empty. No link inside them is followed, no listed path leaves the folder, nothing else is deleted. The library
+goes first (in use: nothing is changed) and `dlss5.json` or `bridge.ini` last, so that a failed removal can be repeated.
+
+<a id="fsr-4-on-linux"></a>**FSR 4 on Linux.** AMD makes FSR 4 for Vulkan only as two signed Windows
+DLLs of its FidelityFX SDK (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`). On x86-64
+Linux the game runs them through [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux), a third-party
+MIT library that loads AMD's unchanged DLLs into a native Linux program (its own PE loader and Windows
+stand-ins, D3DKMT questions answered from libdrm_amdgpu, AMD's SPIR-V adapted to RADV at run time) and gives
+it AMD's FFX API. Neither is in this repository or a release: the launcher's Get FSR 4
+(`tools/characters/get_fsr4.py`, `ttt2char/fsr4.py`) downloads ffx-vk-linux's `portable` branch with the six
+files of its pull request #1 (RDNA 4's FP8 shaders on RADV), SPIRV-Tools and SPIRV-Headers at its submodules'
+commits, AMD's two DLLs and AMD's licence, every one pinned in `ttt2char/fsr4.lock.json` (an archive is taken
+when its SHA-256 is the pinned one, or else when the SHA-256 of its files is: GitHub may compress a commit's
+archive another way, never with other files), builds the library with the player's own CMake and compiler in
+`~/.cache/ttt2/fsr4` (`FFXVK_PORTABLE=OFF`, its target only), and puts it with AMD's files into
+`$XDG_DATA_HOME/ttt2/fsr4` (`TTT2_FSR4_DIR` for another folder) with `bridge.ini`, which names the library and
+its SHA-256 and the lock's. What the build lacks (CMake 3.20+, Ninja or Make, pkg-config, the headers of
+OpenSSL, libdrm with libdrm_amdgpu and Vulkan with `vk.xml`) is named first, with the command for the
+player's distribution. The game (`upscale::load_amd`, `gpu/vulkan/upscale_provider.cpp`) checks AMD's two
+files as on Windows (size and SHA-256), the library against `bridge.ini`, then `dlopen`s it, calls its
+`ffxvkLoad(<folder>)` and takes AMD's five entry points from it; the log line then names "through
+ffx-vk-linux". The device gets FSR 4's features as on Windows plus `vulkanMemoryModelDeviceScope`,
+`descriptorBindingPartiallyBound` and `separateDepthStencilLayouts` (AMD's FSR 4 code uses them), and on
+Linux `VK_EXT_cooperative_matrix_maintenance1`'s `cooperativeMatrixConversions`, which the game tells the
+library through `FFXVK_COOPMAT_MAINTENANCE1=1` (it rewrites AMD's FP8 matrix conversions to that form; RADV
+has no other). Without the files, on another processor or GPU, the game uses the built-in FSR 3.1 and says why.
+
 Booleans also take `true`/`false`, `on`/`off` and `1`/`0`, and values (not
 names) may be in any case; an unknown name or a bad value is left out with
 a warning, keeping that setting's default, and of a name given twice the
 later line counts. Only a regular file of at most 64 KiB is read; one that
 cannot be means the defaults. `TTT2_FULLSCREEN` (`1` fullscreen, another
-value windowed), `TTT2_SCALE` (1, 1.5, 2, 3 or 4), `TTT2_FPS`,
+value windowed), `TTT2_SCALE` (1, 1.5, 2, 3 or 4; on computers also 0.5,
+0.667 and 0.75), `TTT2_UPSCALER` (off, bilinear, gsr1, fsr3, fsr4), `TTT2_UPSCALE_TO`
+(auto, a size such as 1920x1080 or a scale as `TTT2_SCALE`), `TTT2_UPSCALE_SHARPNESS`, `TTT2_FPS`, `TTT2_EXTRA_FRAMES`,
 `TTT2_INPUT_DELAY` (0 to 15 frames), `TTT2_ASYNC_SHADERS`, `TTT2_PICTURE`
 and `TTT2_FIGHTER_DETAIL` win over the file when set and not
 empty, and a value they cannot use is left out with a line in the log.
-The window opens at the render size (in the
-desktop's units: pixels over its scale) when that leaves at least 64 units
-across and 128 down free on the primary display, otherwise at the largest
+The window opens at the output size (the render size, or `upscale_to`'s
+with the upscaler on; in the desktop's units: pixels over its scale) when
+that leaves at least 64 units across and 128 down free on the primary
+display, otherwise at the largest
 multiple of 640x360 that does (at least 640x360; Automatic always so). The
-game logs `ttt2: display: fullscreen no, resolution auto, interpolation yes,
-input delay no (from <file>)` (or `display: defaults (no <file>)`), a line
+game logs `ttt2: display: fullscreen no, resolution auto, ..., frame rate 60, ...
+(from <file>)` (or `display: defaults (no <file>)`), a line
 per variable set, `ttt2: window: <w>x<h> pixels, windowed` and `ttt2: GPU:
 rendering at <w>x<h> (scale <s>)`. The launcher's Settings show
 them in their Display section (but the input delay, which is in their Game
@@ -3534,16 +4395,31 @@ section with the player's name and the language from game.ini: a list of the
 game's languages, `host::game::kLanguages`, by their English names, the one
 chosen being what the game's own reader makes of the file, and a note when the
 file names one the game does not have), a switch each and a list for the resolution
-(Automatic, 1280 × 720 ... 5120 × 2880). Resolution and 120 fps, focused,
-say what the game will do only as far as it can be sure, as the game goes by
+(Automatic, 640 × 360 ... 5120 × 2880). Upscaling (Off; FSR 3 on computers; FSR 4
+where `Caps::fsr4` offers it: Windows and Linux on x86-64; Snapdragon GSR 1 where
+`Caps::gsr1` does: ARM64 Linux and Android; another the file names is listed too) and Upscale to
+follow Resolution (on x86-64 Linux with FSR 4 chosen, a Get FSR 4 button row
+between them: see [FSR 4 on Linux](#fsr-4-on-linux)); Upscale to lists Automatic
+and only the sizes at least Resolution's (`upscale_target_choices`), is greyed with
+the reason while Upscaling is Off, and moves up in the same save when Resolution is
+raised past it (`target_for`; a note on both rows says to what). While upscaling is
+on, Resolution's note says Automatic draws at half the target. Sharpening (Off, 25, 50, 75, 100 %, and a
+value written by hand in its place: `sharpness_choices`) follows Upscale to and is greyed with it. Neural Rendering
+(DLSS 5) and Get Neural Rendering (`Caps::dlss5`: Windows and Linux on x86-64; `dlss5_rows` in
+`launcher/model/settings.cpp`: see [DLSS 5](#dlss-5)) come next, marked Experimental on Windows, with Remove Neural
+Rendering while any of its files are there; Remove FSR 4 (`Caps::fsr4_get`) follows Upscaling the same way. Frame rate
+lists `display::kFrameRates` (60, 120, 180 and 240 fps; Android 60 and 120); Extra frames (Drawn or
+Generated, computers) follows it, is greyed at 60 fps, and says what the one chosen gives and costs (Drawn's
+cost as a warning). Resolution and
+Frame rate, focused, say what the game will do only as far as it can be sure, as the game goes by
 its primary display, which the launcher does not look for (`automatic_note` and `refresh_note` in
 `launcher/core/display.h`). With one monitor: the size Automatic gives on
 it (its height in pixels from SDL's desktop mode) and, when it reports a refresh rate
-below 100 Hz by the game's exact rule, that the game stays at 60 fps (a
-rate just below is shown with decimals, "99.98 Hz", never as 100). With
-several: "enough to cover the main display" without a size, and the 60 fps
-note only when every monitor reports a rate below 100 Hz (it gives the
-highest). The monitors are read again when one is added, removed or
+too low for the frame rate chosen by the game's exact rule, the rate the game stays at (a
+rate just below a limit is shown with decimals, "99.98 Hz", never as 100), or, where the rate
+fits but the display still shows fewer (180 fps at 165 Hz), how many it shows. With
+several: "enough to cover the main display" without a size, and the frame rate's
+note only when every monitor's rate is known (it gives the highest, and what that allows at most). The monitors are read again when one is added, removed or
 changed. The launcher reads the file each time Settings opens and
 writes it whole whenever a control changes, as keyboard.ini (a temporary
 file renamed over it, through a link, keeping its mode); when that fails
@@ -3596,21 +4472,44 @@ debugging:
 | `TTT2_CAPTURE=<dir>` | TV/GamePad images as PNG every `TTT2_CAPTURE_INTERVAL` seconds (default 5); the GamePad's only where its picture is drawn (CUSTOMIZE > PAINT, or `TTT2_GAMEPAD_VIEW=1`) |
 | `TTT2_GAMEPAD_VIEW=1` | draw the Wii U GamePad's own picture (not drawn by default: nothing shows it) |
 | `TTT2_CAPTURE_SEQUENCE=<n>` | with `TTT2_CAPTURE`, also every image shown for the next n frames after each capture, in order (`seq_<capture>_<frame>_<n>.png`, the real image last) |
-| `TTT2_CAPTURE_FIGHT=<f>,<f>+<n>,...` | with `TTT2_CAPTURE` and `TTT2_FIGHT_INPUT`/`TTT2_FIGHT_LOG`, instead of the seconds: the TV image shown after battle frame f (`f<f>.png`), or once f is reached the n-th image in a row on the same battle frame (`f<f>_<n>.png`: a win pose, after the battle's frames stop; a KO holds one for about 120 images; these in their own order, so a match that ends early does not hold them up), so two runs (Full and Reduced) show the same frame; `TTT2_CAPTURE_FIGHT_RUN=<k>`: and the k - 1 images after each |
+| `TTT2_CAPTURE_FIGHT=<f>,<f>+<n>,...` | with `TTT2_CAPTURE` and `TTT2_FIGHT_INPUT`/`TTT2_FIGHT_LOG`, instead of the seconds: the TV image shown after battle frame f (`f<f>.png`), or once f is reached the n-th image in a row on the same battle frame (`f<f>_<n>.png`: a win pose, after the battle's frames stop; a KO holds one for about 120 images; these in their own order, so a match that ends early does not hold them up), so two runs (Full and Reduced) show the same frame; `TTT2_CAPTURE_FIGHT_RUN=<k>`: and the k - 1 images after each; `TTT2_CAPTURE_EXTRA=1`: and the extra frames before each (`<capture>x<n>.png`) |
 | `TTT2_TRACE_AT=<s>`, `TTT2_TRACE_FRAME=<n>` | log every command of one frame; with `TTT2_CAPTURE`, save all its render targets |
 | `TTT2_INPUT_SCRIPT="25:plus,26.5:a"` | press GamePad buttons at given seconds, for unattended runs (`@<hash>` items wait for an archive entry; `30:plus#2` presses on Pro Controller 1, `#3`-`#5` the others, connected for the run). Items that last: `40:touch/400/300/600/320/1.5` touches the GamePad's screen at 400,300 of its 1280 x 720 picture and draws a line to 600,320 in 1.5 s; `40:mouse/0.5/0.5/0.6/0.5/1` moves the mouse with its left button held over the window (fractions of its size); `40:rstick/1/0/0.5` holds the right stick; `40:hold/zr/2` holds a button |
 | `TTT2_TRACE_INPUT=1` | log when each scripted press begins (seconds after start-up, as `TTT2_CAPTURE_START` counts) |
-| `TTT2_FIGHT_INPUT="300:right/20,330:a"`, `TTT2_FIGHT_LOG=<file>` | presses locked to the battle's frames instead of seconds (`/n`: held n frames; from the battle's first frame on `TTT2_INPUT_SCRIPT`'s own presses are left out), and after each battle frame the fighters' state (place, health, move, frame, posture, hit events, buttons, a hash of the player struct without its heap addresses): two runs with the same presses write the same lines however fast each runs, so a setting that must not change a fight is checked by comparing the logs. `TTT2_FIGHT_DUMP=<frame>,...` also writes those frames' player structs. The game seeds its random numbers from the clock as a mode starts (the fighters draw from them as moves start, so the same presses can end in another move, run to run, as on the Wii U); with `TTT2_FIGHT_INPUT` the seed is fixed instead (`TTT2_FIGHT_SEED=<n>`, default 1), so a replay repeats |
+| `TTT2_FIGHT_INPUT="300:right/20,330:a"`, `TTT2_FIGHT_LOG=<file>` | presses locked to the battle's frames instead of seconds (`/n`: held n frames; from the battle's first frame on `TTT2_INPUT_SCRIPT`'s own presses are left out; `60:down/30#2`: on the second controller; `900:script`: the script's are taken again), and after each battle frame the fighters' state (place, health, move, frame, posture, hit events, buttons, a hash of the player struct without its heap addresses): two runs with the same presses write the same lines however fast each runs, so a setting that must not change a fight is checked by comparing the logs. `TTT2_FIGHT_DUMP=<frame>,...` also writes those frames' player structs. The game seeds its random numbers from the clock as a mode starts (the fighters draw from them as moves start, so the same presses can end in another move, run to run, as on the Wii U); with `TTT2_FIGHT_INPUT` the seed is fixed instead (`TTT2_FIGHT_SEED=<n>`, default 1), so a replay repeats |
 | `TTT2_TRACE_PAINT=1` | CUSTOMIZE > PAINT's state and tool as they change, with times |
 | `TTT2_TRACE_ENTRIES=1` | every archive entry the title reads, with times |
 | `TTT2_TRACE_ROSTER=1` | the added fighter's entries |
 | `TTT2_TEST_CUSTOMIZE=<code>:<record>`, `TTT2_TEST_SAVE_SLOT=<slot>=<code>:<record>` | an added fighter's customization record worn without CUSTOMIZE mode, or stored into a saved slot (Added fighters, testing its wardrobe) |
+| `TTT2_TEST_ROOM=<n>[,<n>..]` | Special Stage 2 of the stage screen stands for the rooms on no field of it, one after another: 51 52 53 Tekken Ball's courts, 36 and 37 Fight Lab's laboratory and disco (title/test_room.cpp) |
+| `TTT2_TEST_WEAK=<side>[:<select id>]` | side 0 or 1's fighter in play is left one point of health (with an id: only against that fighter), for test routes that must win or lose a match; not between rounds, which the title sets up with full health (title/test_weak.h) |
 | `TTT2_DUMP_SHADERS=<dir>` | shader binaries, draw registers and generated GLSL |
 | `TTT2_DUMP_TEXTURES=<dir>` | every texture loaded from memory, as PNG |
 | `TTT2_TRACE_TARGETS=1`, `TTT2_WATCH=<hex address>` | render target creation; writes and loads touching an address |
 | `TTT2_CHECK_TILING=1` | compare fast detiling with addrlib per element |
-| `TTT2_SCALE=1/1.5/2/3/4` | render scale of screen-sized targets (over display.ini's resolution; default from the display) |
-| `TTT2_FPS=60/120/180/240` | frames shown per second (over display.ini's interpolation; default 120 on displays of 100 Hz and more) |
+| `TTT2_SCALE=1/1.5/2/3/4` | render scale of screen-sized targets (over display.ini's resolution; default from the display; computers also 0.5, 0.667, 0.75) |
+| `TTT2_UPSCALER=off/bilinear/gsr1/fsr3/fsr4` | the upscaler (over display.ini's upscaler; default off) |
+| `TTT2_UPSCALE_TO=auto/<w>x<h>/<scale>` | the size the upscaler makes the picture at (over display.ini's upscale_to; default the display's) |
+| `TTT2_UPSCALE_SHARPNESS=0..1` | FSR's sharpening, 0 none (over display.ini's sharpness; default 0.5) |
+| `TTT2_GSR=full,plain,fail` | Snapdragon GSR 1 in full floats; without the edges' direction; as if the driver refused it (the bilinear stretch) |
+| `TTT2_RT_LIGHT=0/1/2` | the light by rays: off, low, high (over display.ini's ray_tracing; default off) |
+| `TTT2_DLSS5=1/0` | DLSS 5's neural rendering (over display.ini's dlss5; default off). `gpu/vulkan/nr.h` lists the tests' `TTT2_NR...` |
+| `TTT2_DLSS5_DIR=<dir>` | where the launcher's DLSS 5 files are looked for (default the data folder's `dlss5`) |
+| `TTT2_DLSS5_TEST_GPU=1002:7480`, `TTT2_DLSS5_TEST_DRIVER=25.9.1` | another card and driver version for DLSS 5's check |
+| `TTT2_DLSS5_TEST_FAIL=<n>`, `TTT2_DLSS5_TEST_SLOW=<factor>` | the plugin fails after n runs; frames and GPU taken for that much slower by the speed guard |
+| `TTT2_DLSS5_TEST_REFUSE=1` | the graphics driver refuses the device with the network's features: made without them |
+| `TTT2_FSR4_DIR=<dir>` | where AMD's FSR 4 DLLs are looked for, on Linux with ffx-vk-linux and `bridge.ini` (default the data folder's `fsr4`) |
+| `TTT2_UPSCALE_TRACE=1` | every 10 s the upscaler's slot, runs, resets, jitter and motion vectors' statistics |
+| `TTT2_UPSCALE_MV_DEBUG=1/2/3` | in FSR's place: the motion vectors (a colour wheel), the depth, or the picture stretched by us |
+| `TTT2_STRETCH_CHECK=1` | looks for a fighter drawn out over the picture for one frame (`gpu/vulkan/stretch_check.cpp`): a line for a frame whose fighters' vertices jump or whose triangles are longer than their draw's ever were, and for one whose motion vectors do not fit the picture; totals with `TTT2_UPSCALE_TRACE=1` (2: a line a frame) |
+| `TTT2_STRETCH_PICTURES=<dir>` | every picture shown, extra frames too, compared small with the ones before and after it: a line and the three side by side (PPM) for one unlike both, 60 at most (hit flashes are among them); `TTT2_STRETCH_ALL=1` keeps all in `all.raw` |
+| `TTT2_STRETCH_WIDTHS=<n>` | tells the title for every other n frames that the GPU is slow, so that its scene's width keeps changing |
+| `TTT2_UPSCALE_MV_DUMP=<dir>` | the motion vectors and depth at fight captures, as PFM |
+| `TTT2_UPSCALE_JITTER_TEST=1` | the scene jittered with no upscaler running (to see the jitter) |
+| `TTT2_UPSCALE_FALLBACK=game` | where FSR does not run, the title's own stretch (nearest) instead of ours |
+| `TTT2_FPS=60/120/180/240` | frames shown per second whatever the display (over display.ini's frame_rate; default 60) |
+| `TTT2_EXTRA_FRAMES=drawn/fsr` | how the frames between are made (over display.ini's extra_frames; default drawn) |
+| `TTT2_FRAMEGEN_VIEW=1` | frame generation's own debugging view in its pictures (AMD's: vectors, masks, the inputs) |
 | `TTT2_INTERP_TEST=1` | replays without blending: extra frames must equal real ones |
 | `TTT2_INTERP_2D=1` | blend flat (not depth-tested) draws too |
 | `TTT2_PRESENT_TIMED=1` | present at chosen times instead of at every refresh |
@@ -3630,6 +4529,8 @@ debugging:
 | `TTT2_SHADER_RECORD=0` | the shaders' record neither added to nor used by the game (`--precompile` still reads it) |
 | `TTT2_SHADER_WARMUP=1` / `0` | Android: the record's pipelines made in the background at the start, or not, whatever "Prepare shaders before playing" says |
 | `TTT2_RECORD_THREADS=<n>` | Android: threads of that background making (4 at most by default) |
+| `TTT2_UNSEEN=<parts>` | the hidden parts of the coming fight asked for in one picture of the load screen, without the traced light too; `0`: never |
+| `TTT2_CHECK_SHADERS=1` | a shader taken for one made ahead (it differs only by what other draws left in the registers) is translated all the same and compared; a line where it is another |
 | `TTT2_TRACE_SHADERS=1` | first uses of shaders and pipelines: their class, their cost, frames over 25 ms, totals every 10 s |
 | `TTT2_TRACE_INTERP=1`, `TTT2_TRACE_PACING=1` | draw matching, carried targets; frame readiness, swap times after the vblank |
 | `TTT2_PROFILE_AT=<s>` | GPU time of every operation of one frame |
@@ -3645,6 +4546,7 @@ debugging:
 | `TTT2_TRACE_TEXTS=1` | each text the title asks for (its part and number, and where from), the first time |
 | `TTT2_TRACE_PRACTICE=1` | each position reset in Practice |
 | `TTT2_TRACE_TRANSFORMATION=1` | the cancel rows Jin, Devil Jin and Angel Jin take, and which of them the port makes a transformation |
+| `TTT2_DEEP_SNOW=0` or `1` | Arctic Dream without its deep snow, as the Wii U game has it, or with it (over display.ini's `deep_snow`); `TTT2_TRACE_SNOW=1` logs the snow's blocks |
 | `TTT2_TRACE_INPUT_DELAY=1` | each input delay the fighters' queues get (a mode's start, Practice's Input Delay) |
 | `TTT2_CONTROLLER=playstation/nintendo/xbox` | icons and menu buttons for this kind of controller |
 | `TTT2_DEVICES=keyboard,playstation,...` | the devices the controller pictures show, for the GamePad and Pro Controllers 1-4 (`keyboard`, `playstation`, `xbox`, `nintendo`) |
@@ -3653,11 +4555,21 @@ debugging:
 The launcher (`launcher/app`, `ttt2-launcher`) runs by itself for tests,
 through the same code as its buttons (only the file pickers and the
 confirmations are left out); `--screenshot FILE` saves its window once it
-has loaded, then quits:
+has loaded, then quits. An offscreen test run keeps its own clock while
+nothing real is under way (no program, thread, task, game or update): 1/60 s
+a frame while anything moves, then straight on to what the step waits for
+(the 400 ms an action waits for everything to settle, a `wait:`), and real
+time again while a program or thread works. Its frames are laid out,
+audited and painted as ever, but only those a picture is taken of are
+rasterized: SDL's software renderer was nearly all of a run's time, and
+the real waits most of the rest (the three longest launcher tests took 29
+of CI's 40 minutes; the whole ctest now takes under 4, four tests at a
+time). `TTT2_LAUNCHER_TEST_REAL_TIME=1` keeps real time and every frame
+(`tests/sounds.sh`: the sounds as the disk audio driver plays them):
 
 | Variable | Effect |
 | --- | --- |
-| `TTT2_LAUNCHER_TEST_ACTIONS="install:<GAME>:<FOLDER>;add:kazumi;quit"` | actions one after another, each once the one before has ended: `install:<GAME>:<FOLDER>`, `update`, `add:<name>[,<name>...]`, `add-all-base`, `add-all-owned`, `remove:<name>`, `uninstall:keep`, `uninstall:all`, `play` (ends once the game has run 3 s), `quit`, `add-all:<game>` and `remove-all:<game>` (a game's Add All and Remove All, `tekken7` or `tekken8`, the latter without its question), and `expand-dlc`, `expand-log`, `show-uninstall`, `wait:<seconds>`, `focus:<id>` (the keyboard focus on `play`, `uninstall`, `fighter:<name>`, `add-all`, `dlc` ...), `ids` (logs `@ids` with every id that can take the focus now and, with the browser open, `@picker <game\|folder\|tekken3\|3ds>`), `focused` (logs the id focused now) and `refresh` (logs the id focused afterwards); for Settings `settings` (opens it through the gear), `back`, `bind:<input>:<XKB keycode>[+<XKB keycode>...]` (that input's key clicked unless it waits for one already, then those keys pressed one after another and let go the other way round through the window's key handler, e.g. `bind:face_bottom:39` gives it S, `bind:zl:64` Left Alt, `bind:zl:64+23` is Alt+Tab, which stops choosing; a refused key, Esc and a shortcut log `failed` with the reason) and `reset-keys` (Restore Defaults), and for its Display and Game sections `fullscreen:yes`/`no`, `interpolation:yes`/`no`, `input-delay:yes`/`no`, `async-shaders:yes`/`no`, `precompile-shaders:yes`/`no` and `resolution:<value>` (a value of display.ini's `resolution`, in any case: `auto`, `1920x1080` ...), each setting that switch or list as a click does, which saves display.ini, then reading the file back (`ok` when it holds what was set; the text is what it holds, or why it could not be saved), `player-name:<name>` (Game's Player name typed as a player does: the old one cleared, `<name>` typed, Done, which saves game.ini, then read back; empty: none), `language:<code>` (Game's Language list set to the game's language of that code, `en`, `fr` ... in any case, which saves game.ini, then read back: `ok` when it holds that code) and `type:<text>` (`<text>` as the system's text input gives it, into the name being typed); each logs `@test <action> ok\|failed <why>` to stderr |
+| `TTT2_LAUNCHER_TEST_ACTIONS="install:<GAME>:<FOLDER>;add:kazumi;quit"` | actions one after another, each once the one before has ended: `install:<GAME>:<FOLDER>`, `update`, `add:<name>[,<name>...]`, `add-all-base`, `add-all-owned`, `remove:<name>`, `uninstall:keep`, `uninstall:all`, `get-dlss5[:<DLL>]` (Get Neural Rendering with that `nvngx_dlssnr.dll`, or Update without one), `remove-dlss5` and `remove-fsr4` (Remove Neural Rendering and, on x86-64 Linux, Remove FSR 4, without their question), `play` (ends once the game has run 3 s), `quit`, `add-all:<game>` and `remove-all:<game>` (a game's Add All and Remove All, `tekken7` or `tekken8`, the latter without its question), and `expand-dlc`, `expand-log`, `show-uninstall`, `wait:<seconds>`, `focus:<id>` (the keyboard focus on `play`, `uninstall`, `fighter:<name>`, `add-all`, `dlc` ...), `ids` (logs `@ids` with every id that can take the focus now and, with the browser open, `@picker <game\|folder\|tekken3\|3ds>`), `focused` (logs the id focused now) and `refresh` (logs the id focused afterwards); for Settings `settings` (opens it through the gear), `back`, `bind:<input>:<XKB keycode>[+<XKB keycode>...]` (that input's key clicked unless it waits for one already, then those keys pressed one after another and let go the other way round through the window's key handler, e.g. `bind:face_bottom:39` gives it S, `bind:zl:64` Left Alt, `bind:zl:64+23` is Alt+Tab, which stops choosing; a refused key, Esc and a shortcut log `failed` with the reason) and `reset-keys` (Restore Defaults), and for its Display and Game sections `fullscreen:yes`/`no`, `frame-rate:60`/`120`/`180`/`240`, `sharpness:0`/`25`/`50`/`75`/`100`, `dlss5:on`/`off`, `input-delay:yes`/`no`, `async-shaders:yes`/`no`, `precompile-shaders:yes`/`no` and `resolution:<value>` (a value of display.ini's `resolution`, in any case: `auto`, `1920x1080` ...), each setting that switch or list as a click does, which saves display.ini, then reading the file back (`ok` when it holds what was set; the text is what it holds, or why it could not be saved), `player-name:<name>` (Game's Player name typed as a player does: the old one cleared, `<name>` typed, Done, which saves game.ini, then read back; empty: none), `language:<code>` (Game's Language list set to the game's language of that code, `en`, `fr` ... in any case, which saves game.ini, then read back: `ok` when it holds that code) and `type:<text>` (`<text>` as the system's text input gives it, into the name being typed); each logs `@test <action> ok\|failed <why>` to stderr |
 | `TTT2_LAUNCHER_TEST_SHOTS=<dir>` | the window as `<dir>/NN-<action>.png` after each action (`00-start.png` first, `NN-<action>-running.png` half-way through its task) |
 | `TTT2_LAUNCHER_TEST_PAGE=1` | also all of the window's content, scrolled into view or not, as `...-page.png` |
 | `TTT2_LAUNCHER_TEST_SCALE=2`, `TTT2_LAUNCHER_TEST_SIZE=<w>x<h>` | pictures at twice the scale; the window's size |

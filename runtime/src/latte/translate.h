@@ -131,6 +131,14 @@ void build_environment(const uint32_t* regs, Stage stage, ShaderEnvironment& env
 // A hash of the parts of `env` that the translation of its stage depends on.
 uint64_t environment_key(const ShaderEnvironment& env);
 
+// `env` without what other draws left in the registers and no translation of its stage looks at: textures in slots its
+// program does not sample (`textures`: those it does, TranslatedShader::texture_mask), the kinds of targets it does not
+// write, vertex outputs no input of the pixel shader takes. It translates to the same text.
+ShaderEnvironment plain_environment(const ShaderEnvironment& env, uint32_t textures);
+// A vertex shader's whose draw rasterises nothing (it only writes its vertices out): the pixel shader that is bound, and
+// what the two pass to each other, are another draw's.
+ShaderEnvironment without_pixels(const ShaderEnvironment& env);
+
 // `fetch` is the fetch shader a vertex shader calls (CALL_FS), or null.
 // Returns false with a message for microcode the translator cannot handle.
 bool translate(const Program& program, const Program* fetch, const ShaderEnvironment& env, TranslatedShader& out,

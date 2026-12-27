@@ -19,10 +19,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'SDL extraction failed' }
     }
     $compiler=Join-Path $ToolsRoot 'llvm-mingw-20261020-ucrt-x86_64/bin'
-    $exportLines=& "$compiler/llvm-readobj.exe" --coff-exports "$env:WINDIR/System32/vulkan-1.dll"
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read installed Vulkan loader' }
-    $names=@($exportLines | ForEach-Object { if ($_ -match '^  Name: (vk\w+)$') { $Matches[1] } })
-    if ($names.Count -lt 100) { throw 'Unexpected Vulkan loader export table' }
+    # The import library Get Neural Rendering links its plugin with (launcher/windows/setup_game.py, dlss5_kit; the game
+    # takes Vulkan by function pointers, runtime/src/gpu/vulkan/loader.h): the headers' core functions, the same on every
+    # PC. Not what this PC's own vulkan-1.dll exports: one from before Vulkan 1.3 lacks some of them.
+    $core=(Get-Content -LiteralPath 'third_party/Vulkan-Headers/include/vulkan/vulkan_core.h' -Raw) -replace '(?s)#define VK_KHR_surface 1\b.*',''
+    $names=@([regex]::Matches($core,'VKAPI_CALL (vk\w+)\(') | ForEach-Object { $_.Groups[1].Value })
+    if ($names.Count -lt 100) { throw 'Unexpected Vulkan headers' }
     $definition=Join-Path $native 'vulkan-1.def'
     @('LIBRARY vulkan-1.dll','EXPORTS') + $names | Set-Content -LiteralPath $definition -Encoding ascii
     & "$compiler/llvm-dlltool.exe" -m i386:x86-64 -d $definition -l "$native/libvulkan-1.dll.a"

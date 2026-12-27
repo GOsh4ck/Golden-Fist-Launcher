@@ -130,7 +130,7 @@ static const Renderer::SlotRecord* counterpart(const Renderer::FrameRecord& b_fr
 // 256 bytes of each block (enough to tell): words that differ, words that
 // changed a lot (more than a quarter of their magnitude), differing words
 // that are not ordinary floats (integers, flags), and how far the floats
-// moved in all (the sum of their changes).
+// moved in all (the sum of their changes), and the one that moved most.
 Renderer::Difference Renderer::difference(const FrameRecord& a_frame, const DrawRecord& a, const FrameRecord& b_frame,
                                           const DrawRecord& b) {
     Difference d{};
@@ -168,6 +168,7 @@ Renderer::Difference Renderer::difference(const FrameRecord& a_frame, const Draw
                 std::memcpy(&fy, &y, 4);
                 const float change = std::fabs(fx - fy);
                 s.distance += change;
+                s.most = std::max(s.most, change);
                 if (change > 0.25f * (std::fabs(fx) + std::fabs(fy)) + 1e-3f) ++s.large;
             }
         }
@@ -176,6 +177,7 @@ Renderer::Difference Renderer::difference(const FrameRecord& a_frame, const Draw
         d.compared += s.compared;
         d.odd += s.odd;
         d.distance += s.distance;
+        d.most = std::max(d.most, s.most);
     }
     return d;
 }
@@ -188,18 +190,28 @@ void Renderer::FrameRecord::clear() {
     overflow = false;
 }
 
-void Renderer::init_interpolation() {
-    // The run's frame rate (TTT2_FPS, or 60 when display.ini turns
-    // interpolation off), else smoother than the title's 60 only on displays
-    // that refresh faster (the window's, or the primary one it is likely
-    // moved to).
-    uint32_t fps = host::display::active().fps;
-    if (fps == 0) {
+uint32_t Renderer::shown_per_frame() {
+    // TTT2_FPS as it is; display.ini's frame rate only as far as the display
+    // can show it (the window's, or the primary one it is likely moved to).
+    const host::display::Active& active = host::display::active();
+    uint32_t fps = active.fps;
+    if (!active.fps_forced) {
         const float hz = std::max(host::display_refresh_rate(), host::window_refresh_rate());
-        fps = hz >= host::display::kInterpolationHz ? 120 : 60;
+        fps = host::display::fitted_rate(fps, hz);
     }
-    frames_per_frame_ = std::clamp((fps + 30) / 60, 1u, 4u);
-    if (frames_per_frame_ > 1) create_records();
+    return std::clamp((fps + 30) / 60, 1u, 4u);
+}
+
+void Renderer::init_interpolation() {
+    frames_per_frame_ = shown_per_frame();
+    if (nr_.on() && frames_per_frame_ > 1 && !framegen_wanted_) {
+        // (A frame drawn again would go without the network, or need a run
+        // and a history of its own: nr.h.)
+        std::fprintf(stderr, "ttt2: nr: 60 frames/s while neural rendering is on: no extra frames are drawn (generated "
+                             "ones, extra_frames = fsr, can be)\n");
+        frames_per_frame_ = 1;
+    }
+    if (frames_per_frame_ > 1 && !framegen_wanted_) create_records(); // (else at the first frame logged)
     std::fprintf(stderr, "ttt2: GPU: %u frames/s (%u per frame the title renders)\n", 60 * frames_per_frame_,
                  frames_per_frame_);
 }
@@ -386,7 +398,12 @@ bool Renderer::logs_frames() {
     // (A bench or A/B renders the logged frame again, whatever the GPU's speed.)
     static const bool bench = std::getenv("TTT2_GPU_BENCH") != nullptr || std::getenv("TTT2_GPU_AB") != nullptr;
     bool on = frames_per_frame_ > 1 || view;
-    if (frames_per_frame_ > 1 && !view && !bench) {
+    framegen_wake();
+    if (generates_frames() && !view && !bench) {
+        on = false; // (generated: nothing is drawn again)
+    } else if (nr_.on() && !view && !bench) {
+        on = false; // (they would go without the network)
+    } else if (frames_per_frame_ > 1 && !view && !bench) {
         on = !extra_frames_unlogged();
     } else if (gpu_unlogged_) {
         gpu_unlogged_ = false; // (the view window logs: the windows' own figures decide again)
@@ -517,6 +534,7 @@ void Renderer::note_target_read(const Target* c) {
 
 void Renderer::copy_image(const Image& src, const Image& dst) {
     if (bench_.flags & Bench::kNoCopies) return;
+    ++side_work_;
     end_rendering();
     barrier();
     VkImageCopy region{};
@@ -532,7 +550,9 @@ void Renderer::begin_replay(uint32_t n) {
     replay_started_ = started;
     end_rendering();
     replaying_ = true;
+    light_pass();
     if (n == 0) { // the view window's
+        if (notes_scene()) upscale_begin(0, frame_number_ - 1, false);
         view_replay_ = true;
         replay_draw_ = 0;
         view_replaced_ = 0;
@@ -595,7 +615,10 @@ void Renderer::begin_replay(uint32_t n) {
         copy_image(t->start_copy, t->image);
         t->written = stamp();
     }
-    if (n != 1) return; // the match holds for every extra frame of this frame
+    if (n != 1) { // the match holds for every extra frame of this frame
+        if (notes_scene()) upscale_begin(n, frame_number_ - 1, !bench_.on);
+        return;
+    }
     const FrameRecord& cur = frame_records_[current_record_];
     const FrameRecord& prev = frame_records_[current_record_ ^ 1];
     match_.assign(cur.draws.size(), -1);
@@ -698,6 +721,11 @@ void Renderer::begin_replay(uint32_t n) {
                 ++rejected;
                 continue;
             }
+            // (Put somewhere else, not moved: a hotel that glides past a lift
+            // for ever starts again 90 m higher. Half way it is nowhere near
+            // either place. It stays where this frame has it.)
+            constexpr float kJump = 30000; // 30 m in a step
+            if (p.d.most > kJump) continue;
             g.paired[p.k] = 1;
             match_[g.cur[p.c]] = static_cast<int32_t>(g.prev[p.k]);
         }
@@ -717,6 +745,7 @@ void Renderer::begin_replay(uint32_t n) {
     static const bool test = std::getenv("TTT2_INTERP_TEST") != nullptr; // replay without blending
     replay_blend_ = !test && !cur.overflow && !prev.overflow && scene > 0 && matched * 10 >= scene * 8 &&
                     rejected * 4 <= matched;
+    if (notes_scene()) upscale_begin(n, frame_number_ - 1, !bench_.on);
     ++replays_;
     if (replay_blend_) ++blended_replays_;
     match_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -735,6 +764,10 @@ void Renderer::begin_replay(uint32_t n) {
 // them too, on one CPU thread, and the title waits for its frames, which
 // end after their replays (a slow CPU would slow the game down).
 bool Renderer::want_replays() {
+    if (picture_held_) return false; // (its title frame is not shown either)
+    // (A test, on a processor's driver: all of them, however long they take.)
+    static const bool always = std::getenv("TTT2_TEST_EXTRA_FRAMES_ALWAYS") != nullptr;
+    if (always && frames_per_frame_ > 1) return true;
     // Its time to spare per frame without the last frame's replays, the
     // frame's own work, and what replays cost for it, averaged over some
     // frames (a shader compiled now and then is no reason to stop).
@@ -783,9 +816,20 @@ bool Renderer::want_replays() {
             bool skipping = gpu_skipping_, by_window = false; // (by_window: this window's own figures decided)
             if (gpu_trying_ > 0) {
                 // Trying again: the second window decides on what it measured.
-                if (--gpu_trying_ == 0) {
+                // (Generated ones: once there was something to generate; a
+                // 2D menu, which has none, says nothing about a fight.)
+                const bool idle = generates_frames() && gpu_window_replays_ == 0 && gpu_window_behind_ == 0;
+                if (!idle && --gpu_trying_ == 0) {
                     skipping = window_need > budget - 0.001;
                     by_window = true;
+                    if (!skipping && generates_frames()) framegen_next_rest_ = kRest;
+                    if (skipping && generates_frames()) {
+                        char why[96];
+                        std::snprintf(why, sizeof why, "the graphics card is too slow for it (%.1f ms a frame with it)",
+                                      window_need * 1000.0);
+                        framegen_failed_ = why;
+                        framegen_slow_ = true;
+                    }
                     if (skipping) {
                         gpu_retry_every_ = std::min(gpu_retry_every_ * 2, 7200u);
                     } else {
@@ -895,6 +939,8 @@ bool Renderer::extra_frames_unlogged() {
 void Renderer::end_replay() {
     end_rendering();
     replaying_ = false;
+    light_pass(); // (the title's next frame: not lit by this picture's light)
+    if (notes_scene()) upscale_begin(0, frame_number_, true); // (the next frame)
     if (view_replay_) {
         view_replay_ = false;
         // Kept only when the camera was found: a frame the title rendered

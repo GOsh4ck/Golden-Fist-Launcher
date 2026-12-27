@@ -185,10 +185,11 @@ fs::path previous_file(const fs::path& appimage) {
 }
 
 std::vector<std::string> open_with_rollback(const fs::path& appimage, const std::string& version) {
-    // ($1 the AppImage, $2 its previous one, $3 the version opened. 128 + N: ended by signal N.)
+    // ($1 the AppImage, $2 its previous one, $3 the version opened. 128 + N: ended by signal N; 127: that too, where
+    // the AppImage's runtime unpacked it instead of mounting it, or it could not be started.)
     static const char* const script =
         "\"$1\"; c=$?\n"
-        "if [ \"$c\" -gt 128 ] && [ -e \"$2\" ] && mv -f \"$2\" \"$1\"; then\n"
+        "if [ \"$c\" -ge 127 ] && [ -e \"$2\" ] && mv -f \"$2\" \"$1\"; then\n"
         "  echo \"ttt2-launcher: version $3 ended (code $c) before its first frame: the version before is back\" >&2\n"
         "  unset TTT2_LAUNCHER_CONTINUE\n" // (the update stops there: never again by itself)
         "  TTT2_LAUNCHER_ROLLED_BACK=\"$3\" exec \"$1\"\n"

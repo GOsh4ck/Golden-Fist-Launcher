@@ -33,6 +33,7 @@ release_license_files=(
     launcher/ui/fonts/BarlowCondensed/OFL.txt
     launcher/ui/fonts/JetBrainsMono/OFL.txt
     launcher/ui/fonts/FiraSans/OFL.txt
+    licenses/FidelityFX-SDK.txt
     licenses/SDL/LICENSE.txt
     licenses/SDL/edid.txt
     licenses/SDL/hidapi.txt
@@ -41,6 +42,7 @@ release_license_files=(
     licenses/SDL/xdg-user-dirs.txt
     licenses/SDL/xsettings-client.txt
     licenses/SDL/yuv2rgb.txt
+    licenses/Snapdragon-GSR.txt
     licenses/ZArchive.txt
     licenses/addrlib.txt
     licenses/appimage-runtime/libfuse-LGPL2.txt
@@ -216,6 +218,17 @@ release_check_licenses() {
     local file
     for file in "${release_license_files[@]}"; do
         [ -s "$1/$file" ] || die "the license text $file is missing (or empty) in $1"
+    done
+}
+
+# release_check_importer_licenses DIR: DIR (what tools/linux/importer_tools.sh collected) has the license texts of
+# the importer's own programs (the main ones: that script stops when a text is not where it was).
+release_check_importer_licenses() {
+    local part
+    for part in python/cpython.txt python/openssl-3.txt numpy/LICENSE.txt pillow/LICENSE gamescope/gamescope.txt \
+        gamescope/wlroots.txt gamescope/wayland.txt gamescope/libxkbcommon.txt gamescope/pixman.txt gamescope/libdrm.txt \
+        gamescope/libx11-dev.txt gamescope/libxcb1-dev.txt gamescope/libluajit-5.1-dev.txt; do
+        [ -s "$1/$part" ] || die "the license text $part of the importer's programs is missing (or empty) in $1"
     done
 }
 

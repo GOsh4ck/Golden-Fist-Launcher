@@ -168,6 +168,14 @@ add_subdirectory(runtime)
 # kit are the PC's; the generated code is made on the PC too. TTT2_ANDROID_TESTS: the same tests built for Android
 # too, and the launcher's (with TTT2_ANDROID_LAUNCHER), which ctest runs on a device or the emulator through
 # CMAKE_CROSSCOMPILING_EMULATOR (tools/android/build.sh TESTS=1, tools/android/test_on_device.sh).
+# TTT2_LINUX_KIT: only the kit the AppImage carries, with its own compiler and
+# libraries (tools/linux/kit.sh configures it so, with
+# cmake/toolchain-linux-kit.cmake).
+option(TTT2_LINUX_KIT "Build only the AppImage's kit, for the compiler that comes with it (tools/linux/kit.sh)" OFF)
+if(TTT2_LINUX_KIT)
+    add_subdirectory(launcher/builder)
+    return()
+endif()
 if(NOT ANDROID)
     enable_testing()
     add_subdirectory(tests)

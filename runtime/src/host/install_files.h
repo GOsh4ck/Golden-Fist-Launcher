@@ -21,9 +21,16 @@ inline auto read_at(int fd, void* p, size_t n, uint64_t offset) { return io::pre
 inline int sync_data(int fd) { return io::flush(fd); }
 inline void replace(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
 #ifdef _WIN32
-    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        ec = std::error_code(GetLastError(), std::system_category());
-    else ec.clear();
+    // (A program that was just written or has just ended can still be open for a moment, a virus scanner's or
+    // Windows' own doing, and is then not replaced: tried again for two seconds.)
+    for (int tries = 0;; ++tries) {
+        ec.clear();
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        const DWORD error = GetLastError();
+        ec = std::error_code(static_cast<int>(error), std::system_category());
+        if (tries == 20 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) return;
+        Sleep(100);
+    }
 #else
     std::filesystem::rename(from, to, ec);
 #endif

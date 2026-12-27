@@ -4,6 +4,9 @@
 // game, and what the focused item does or why it cannot.
 
 #include "app.h"
+#if defined(__ANDROID__)
+#include "backend_android.h"
+#endif
 #include "utf8_path.h"
 
 #include "builders.h"
@@ -202,6 +205,7 @@ void App::home_readout(const std::string& key) {
         int n = 0;
         for (const m::Line& l : view_.game.body) {
             const bool error = l.tone == m::Tone::kError;
+            if (error && view_.game.state == m::GameState::kInstalled) continue; // (above the facts: home_errors)
             if (!error && (!notes || l.kind != m::Line::Kind::kNote)) continue;
             const std::string id = "home/note" + std::to_string(n++);
             const Tone tone = error ? Tone::Bad : l.icon == m::Icon::kWarning ? Tone::Warn : Tone::Blue;
@@ -209,6 +213,25 @@ void App::home_readout(const std::string& key) {
                  tone == Tone::Blue ? "stroke:info" : "stroke:warn");
         }
     });
+}
+
+// Why the game could not start or stopped, first below its name and brought into view once: a phone's screen ends
+// about there, and an error below its end is one the player never sees.
+void App::home_errors() {
+    Ui& ui = *ui_;
+    int n = 0;
+    for (const m::Line& l : view_.game.body) {
+        if (l.tone != m::Tone::kError) continue;
+        note(ui, "home/error" + std::to_string(n++), Tone::Bad, l.text.empty() ? l.title : l.text,
+             fit(Box{.margin = {0, 0, 0, 12}}, SeamFit::BlueRect), "stroke:warn");
+    }
+    const std::string& error = model_->facts().game_error;
+    if (error == error_shown_) return;
+    const Rect said = ui.rect("home/error0"), half = ui.rect("home/blue"); // (the last frame's)
+    if (!error.empty() && said.h <= 0) return;
+    error_shown_ = error;
+    if (!error.empty() && said.bottom() + 12 > half.bottom())
+        ui.scroll_by("home/blue", std::min(said.bottom() + 12 - half.bottom(), said.y - half.y));
 }
 
 // The launcher's own update, on the blue side under the game.
@@ -438,6 +461,7 @@ void App::home_installed(const Box& crimson, const Box& blue) {
     // (UPDATE focused: its parts take the facts' and the notice's place, what they say is in them; a small window
     // scrolls to them while they come in, then leaves the scrolling to the player.)
     const bool parts = readout_key_ == "update-everything" && !view_.game.update.empty();
+    home_errors();
     if (!parts) {
         facts(ui, "home/facts", list, fit(Box{.margin = {0, 0, 0, 12}}, SeamFit::BlueRect));
         notice_card();
@@ -610,6 +634,11 @@ void App::home_first_run(const Box& crimson, const Box& blue) {
 #else
     game_head(tr("home.port_kick", "Native PC port · built from your own copy"));
 #endif
+#if defined(__ANDROID__)
+    // (Before anything is built: what the GPU check found that would keep the game from running.)
+    if (const std::string refusal = android::gpu_refusal(); !refusal.empty())
+        note(ui, "home/gpu", Tone::Warn, refusal, fit(Box{.margin = {0, 0, 0, 12}}, SeamFit::BlueRect), "stroke:warn");
+#endif
     section_label(ui, "home/needs-label", tr("home.install_needs", "What the install needs"), Half::Blue, {},
                   fit(Box{.margin = {0, 4, 0, 0}}, SeamFit::BlueRect));
     const Fact list[] = {
@@ -637,7 +666,13 @@ void App::home_first_run(const Box& crimson, const Box& blue) {
 #else
         {tr("home.space", "Space"), {{tr("home.install_space", "About 16 GB, plus 3 GB while building"), kValue}}, false},
         {tr("home.this_pc", "This PC"),
-         {{kProcessor == Processor::aarch64
+         {{f.own_compiler // (the AppImage's kit: only the processor is left to check)
+               ? kProcessor == Processor::aarch64
+                     ? tr("home.this_pc_own_arm64", "A 64-bit ARM processor: checked first. The compiler comes with "
+                                                    "the launcher")
+                     : tr("home.this_pc_own", "An x86-64-v3 processor: checked first. The compiler comes with the "
+                                              "launcher")
+           : kProcessor == Processor::aarch64
                ? tr("home.this_pc_value_arm64", "A C++ compiler and a 64-bit ARM processor: checked first")
                : tr("home.this_pc_value", "A C++ compiler and an x86-64-v3 processor: checked first"),
            kValue}},

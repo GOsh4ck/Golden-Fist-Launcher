@@ -77,7 +77,7 @@ bool update_ready(const Facts& facts) {
     // from before the record are many.)
     if (facts.caps.windows && facts.game_built.empty()) return false;
     return facts.install.state == InstallState::kInstalled && !facts.this_build.empty() &&
-           facts.game_built != facts.this_build;
+           (facts.game_built != facts.this_build || facts.no_program);
 }
 
 std::string shown_build(const std::string& build) {
@@ -109,7 +109,8 @@ MovesBlock moves_block(const Facts& facts) {
     if (s.tekken8_build_known != true) return MovesBlock::kBuild;
     if (!s.tekken8_run_error.empty()) return MovesBlock::kRun;
     // (Windows: the worker gets what runs it; there is nothing to install by hand.)
-    if (facts.caps.prerequisites_listed && (s.gamescope.empty() || s.pactl.empty() || s.tekken8_helper.empty())) {
+    if (facts.caps.prerequisites_listed && (s.gamescope.empty() || s.xwayland_missing || s.pactl.empty() ||
+                                            s.tekken8_helper.empty())) {
         return MovesBlock::kTools;
     }
     if (!s.steam_running) return MovesBlock::kSteam;

@@ -6,6 +6,7 @@
 #include "display.h"
 #include "game_ini.h"
 #include "host/game_settings.h"
+#include "host/x86_features.h"
 #include "json.h"
 #include "paths.h"
 #include "protocol.h"
@@ -140,6 +141,7 @@ void test_status() {
     check(s->python_version == "3.14.0" && s->numpy && !s->pillow, "status: python");
     check(!s->packages_gettable && s->packages_size == 0, "status: no \"packages\": not gettable");
     check(s->gamescope == "/usr/bin/gamescope" && s->pactl.empty() && s->helper == "prebuilt", "status: tools");
+    check(!s->xwayland_missing, "status: Xwayland is only asked for with the launcher's own gamescope");
     check(s->steam_installed && !s->steam_running, "status: steam");
     check(s->tekken7_usable() && s->tekken7_path == "/s/steamapps/common/TEKKEN 7", "status: tekken 7");
     check(s->packs_folder == "/d/ttt2/characters", "status: packs folder");
@@ -183,7 +185,7 @@ void test_status() {
     // Tekken 8 with a stand-in Reina.
     const auto both = parse_status(R"({
         "tools": {"gamescope": "/usr/bin/gamescope", "pactl": "/usr/bin/pactl", "helper": "prebuilt",
-                  "tekken8_helper": "mingw", "cc": "/usr/bin/gcc"},
+                  "tekken8_helper": "mingw", "cc": "/usr/bin/gcc", "xwayland_missing": true},
         "steam": {"installed": true, "running": true},
         "tekken7": {"found": true, "path": "/l/TEKKEN 7", "error": "Tekken 7 has not run with Proton yet",
                     "readable": true},
@@ -198,8 +200,9 @@ void test_status() {
                       "partial_subtitles": true},
                      {"name": "josie", "display": "Josie Rizal", "dlc": null, "installed": true,
                       "moveset_saved": true, "subtitles_saved": false, "partial_subtitles": true}]})");
-    check(both && both->tekken8_helper == "mingw" && both->helper == "prebuilt" && both->cc == "/usr/bin/gcc",
-          "status both: each game's helper, the C compiler");
+    check(both && both->tekken8_helper == "mingw" && both->helper == "prebuilt" && both->cc == "/usr/bin/gcc" &&
+              both->xwayland_missing,
+          "status both: each game's helper, the C compiler, no Xwayland");
     check(both && !both->tekken7_usable() && both->tekken7_readable && both->readable(kTekken7) &&
               both->found(kTekken7),
           "status both: Tekken 7 readable, not usable");
@@ -812,6 +815,12 @@ void test_paths(const fs::path& root) {
     check(kit_version(root / "kit") == "0.3.0-abc1234" && kit_version(root / "nokit").empty(), "kit version");
     write(games / "done/.ttt2-build", "compiler clang++ 21\nkit 0.2.0-0000000\n");
     check(built_version(games / "done") == "0.2.0-0000000" && built_version(games / "new").empty(), "built version");
+    check(!has_program(games / "done"), "program: none");
+    write(games / "done" / kProgramName, "");
+    check(!has_program(games / "done"), "program: empty");
+    write(games / "done" / kProgramName, "x");
+    check(has_program(games / "done"), "program: there");
+    fs::remove(games / "done" / kProgramName);
     check(find_in_path("sh").has_value() && !find_in_path("no-such-program-ttt2").has_value(), "find in PATH");
 }
 
@@ -849,6 +858,24 @@ void test_system() {
     check(missing_cpu_features("Features : fp asimd\n", Processor::aarch64).empty() &&
               missing_cpu_features("", Processor::aarch64).empty(),
           "cpu: ARM64 lacks nothing");
+
+    // As the processor answers (Windows, and the game program as it starts): the words of cpuid and XCR0.
+    using cafe::host::x86::Answers;
+    const auto lacks = [](const Answers& answers) {
+        std::string names;
+        for (const std::string& name : cafe::host::x86::missing_v3(answers)) names += (names.empty() ? "" : " ") + name;
+        return names;
+    };
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 7}).empty(), "cpuid: Haswell has x86-64-v3");
+    check(lacks({0x7ed8320b, 0x000001a9, 0x2fabbfff, 7}).empty(), "cpuid: Excavator has x86-64-v3");
+    check(lacks({0x1fbee3ff, 0, 1, 7}) == "AVX2 BMI1 BMI2 F16C FMA LZCNT MOVBE", "cpuid: Sandy Bridge");
+    check(lacks({0x029ee3ff, 0, 1, 0}) == "AVX AVX2 BMI1 BMI2 F16C FMA LZCNT MOVBE XSAVE", "cpuid: Westmere");
+    // (AVX switched off in the OS, or not passed on by a virtual machine: the features are there, their registers
+    // are not.)
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 0}) == "AVX AVX2 F16C FMA", "cpuid: no AVX registers");
+    check(lacks({0x7ffafbff, 0x000027ab, 0x00000021, 3}) == "AVX AVX2 F16C FMA", "cpuid: the XMM registers alone");
+    check(lacks({0x7ffafbff, 0x0000278b, 0x00000021, 7}) == "AVX2", "cpuid: AVX2 alone hidden");
+    check(cafe::host::x86::missing_v3({}).size() == 16, "cpuid: no answers");
 
     Distro d = parse_os_release("NAME=\"Example Linux\"\nID=example\nID_LIKE=arch\n");
     check(d.name == "Example Linux" && d.like.size() == 2 && d.like[1] == "arch", "os-release: like arch");
@@ -945,6 +972,21 @@ void test_compiler(const fs::path& root) {
           "compiler: a versioned Clang, the newest that will do");
     ::setenv("PATH", saved_path.c_str(), 1);
     if (cxx) ::setenv("CXX", saved_cxx.c_str(), 1);
+
+    // The kit's own, where it has one.
+    check(!kit_compiler({}) && !kit_compiler(root / "kit"), "compiler: a kit without its own");
+    fs::create_directories(root / "kit/toolchain/bin");
+    write(root / "kit/toolchain/bin/clang++", "");
+    write(root / "kit/toolchain/VERSION", "Clang 21.1.8\n");
+    const auto own = kit_compiler(root / "kit");
+    check(own && own->own && own->name == "Clang 21.1.8" && own->path == root / "kit/toolchain/bin/clang++",
+          "compiler: the kit's own");
+    setenv("TTT2_COMPILER", "g++-15", 1);
+    const auto named = kit_compiler(root / "kit");
+    check(named && !named->own && named->name == "g++-15", "compiler: the one named in place of the kit's");
+    unsetenv("TTT2_COMPILER");
+    fs::remove(root / "kit/toolchain/bin/clang++");
+    check(kit_compiler(root / "kit").has_value(), "compiler: a damaged kit's is not looked for on the PC");
 }
 
 void test_actions() {
@@ -1032,11 +1074,11 @@ void test_actions() {
               (*lines)[1].args == std::vector<std::string>{"remove:gon"},
           "actions: same-line and in-view (" + error + ")");
     const auto shown = parse_test_actions(
-        "fullscreen:yes;fullscreen:no;resolution:1920x1080;resolution:AUTO;interpolation:no;interpolation:yes;"
-        "input-delay:yes",
+        "fullscreen:yes;fullscreen:no;resolution:1920x1080;resolution:AUTO;frame-rate:60;frame-rate:240;"
+        "input-delay:yes;sharpness:25",
         &error);
-    check(shown && shown->size() == 7, "actions: display settings (" + error + ")");
-    if (shown && shown->size() == 7) {
+    check(shown && shown->size() == 8, "actions: display settings (" + error + ")");
+    if (shown && shown->size() == 8) {
         check((*shown)[0].name == "fullscreen" && (*shown)[0].args == std::vector<std::string>{"yes"} &&
                   (*shown)[0].label() == "fullscreen-yes" && (*shown)[1].args[0] == "no",
               "actions: fullscreen");
@@ -1045,9 +1087,10 @@ void test_actions() {
               "actions: resolution");
         check((*shown)[3].args == std::vector<std::string>{"auto"} && (*shown)[3].text == "resolution:AUTO",
               "actions: resolution as the file names it");
-        check((*shown)[4].name == "interpolation" && (*shown)[4].args[0] == "no" &&
-                  (*shown)[5].label() == "interpolation-yes",
-              "actions: interpolation");
+        check((*shown)[4].name == "frame-rate" && (*shown)[4].args[0] == "60" &&
+                  (*shown)[5].label() == "frame-rate-240",
+              "actions: frame-rate");
+        check((*shown)[7].name == "sharpness" && (*shown)[7].args[0] == "25", "actions: sharpness");
         check((*shown)[6].name == "input-delay" && (*shown)[6].args[0] == "yes" &&
                   (*shown)[6].label() == "input-delay-yes",
               "actions: input-delay");
@@ -1057,8 +1100,9 @@ void test_actions() {
                             "refresh:now", "bind", "bind:face_bottom", "bind:face_bottom:", "bind:nope:38",
                             "bind:face_bottom:x", "bind:face_bottom:0", "settings:now", "reset-keys:all",
                             "bind:zl:64+", "bind:zl:+64", "bind:zl:64++23", "bind:zl:64+x", "bind:zl:-1",
-                            "fullscreen", "fullscreen:", "fullscreen:on", "fullscreen:YES", "interpolation",
-                            "interpolation:1", "input-delay", "input-delay:2", "input_delay:yes", "async-shaders",
+                            "fullscreen", "fullscreen:", "fullscreen:on", "fullscreen:YES", "frame-rate",
+                            "frame-rate:", "frame-rate:yes", "frame-rate:90", "frame-rate:120fps", "interpolation:yes",
+                            "sharpness", "sharpness:10", "sharpness:50%", "input-delay", "input-delay:2", "input_delay:yes", "async-shaders",
                             "async-shaders:1", "async_shaders:yes", "precompile-shaders", "precompile-shaders:on", "resolution",
                             "resolution:", "resolution:1920", "resolution:1366x768",
                             "resolution:auto:x", "add-all", "add-all:", "add-all:tekken6", "remove-all",
@@ -1088,14 +1132,14 @@ void test_display(const fs::path& root) {
     int saved = 0;
     for (const bool fullscreen : {false, true}) {
         for (const display::Resolution resolution : display::kResolutions) {
-            for (const bool interpolation : {true, false}) {
+            for (const uint32_t frame_rate : display::kFrameRates) {
                 for (const bool input_delay : {false, true}) {
-                    const display::Settings settings{fullscreen, resolution, interpolation, input_delay};
+                    const display::Settings settings{fullscreen, resolution, frame_rate, input_delay};
                     std::string error;
                     const bool ok = save_display(file, settings, &error);
                     const display::Loaded loaded = display::load(file);
                     const std::string what = "display: round trip of " + std::string(display::name_of(resolution)) +
-                                             (fullscreen ? ", fullscreen" : "") + (interpolation ? "" : ", 60 fps") +
+                                             (fullscreen ? ", fullscreen" : "") + ", " + std::to_string(frame_rate) + " fps" +
                                              (input_delay ? ", input delay" : "");
                     check(ok && error.empty(), what + ", saved (" + error + ")");
                     check(loaded.error.empty() && loaded.settings == settings &&
@@ -1106,7 +1150,25 @@ void test_display(const fs::path& root) {
             }
         }
     }
-    check(saved == 48, "display: all 48 saved");
+    const int every = static_cast<int>(2 * std::size(display::kResolutions) * std::size(display::kFrameRates) * 2);
+    check(saved == every, "display: all " + std::to_string(every) + " saved");
+    // The upscaler and its target, each value (written whole, as above).
+    for (const display::Upscaler upscaler : display::kUpscalers) {
+        for (const display::Resolution target : display::kUpscaleTargets) {
+            display::Settings settings;
+            settings.upscaler = upscaler;
+            settings.upscale_to = target;
+            const std::string what = "display: round trip of upscaler " + std::string(display::name_of(upscaler)) +
+                                     " to " + std::string(display::name_of(target));
+            check(save_display(file, settings) && display::load(file).settings == settings, what);
+        }
+    }
+    for (const uint32_t percent : sharpness_choices(30)) {
+        display::Settings settings;
+        settings.sharpness = percent;
+        check(save_display(file, settings) && display::load(file).settings == settings,
+              "display: round trip of sharpness " + std::to_string(percent));
+    }
     std::error_code ec;
     size_t files = 0;
     for (const auto& entry : fs::directory_iterator(file.parent_path(), ec)) files += entry.path() == file ? 1 : 100;
@@ -1121,7 +1183,7 @@ void test_display(const fs::path& root) {
     write(elsewhere, "fullscreen = yes\n");
     fs::remove(file, ec);
     fs::create_symlink("../../dotfiles/display.ini", file, ec);
-    const display::Settings big{true, display::Resolution::k2880, false};
+    const display::Settings big{true, display::Resolution::k2880, *std::prev(std::end(display::kFrameRates))}; // (phones: 120)
     check(save_display(file, big) && fs::is_symlink(file, ec) && display::load(elsewhere).settings == big,
           "display: a link followed and kept");
     fs::remove(file, ec);
@@ -1159,6 +1221,9 @@ void test_display(const fs::path& root) {
     check(unreadable_reason("something else", file) == "something else", "display: other reasons as they are");
 
     check(resolution_label(display::Resolution::kAuto) == "Automatic" &&
+              resolution_label(display::Resolution::k360) == "640 \u00d7 360" &&
+              resolution_label(display::Resolution::k480) == "854 \u00d7 480" &&
+              resolution_label(display::Resolution::k540) == "960 \u00d7 540" &&
               resolution_label(display::Resolution::k720) == "1280 \u00d7 720" &&
               resolution_label(display::Resolution::k1080) == "1920 \u00d7 1080" &&
               resolution_label(display::Resolution::k2880) == "5120 \u00d7 2880",
@@ -1188,6 +1253,17 @@ void test_display(const fs::path& root) {
               gpu_tier("Device: Adreno (TM) 6") == GpuTier::kMedium && gpu_tier("no device line") == GpuTier::kMedium &&
               gpu_tier("") == GpuTier::kMedium,
           "display: a phone's GPU tier");
+    // Android's Graphics and Ray tracing: none turns it on or off, and with it on each is still known for what it is.
+    for (const GpuTier tier : {GpuTier::kLow, GpuTier::kMedium, GpuTier::kHigh}) {
+        check(with_graphics({}, tier).ray_tracing == display::RayTracing::kOff && graphics_of(with_graphics({}, tier)) == tier,
+              "display: Graphics leave Ray tracing off");
+        for (const display::RayTracing rays : display::kRayTracings) {
+            display::Settings s;
+            s.ray_tracing = rays;
+            s = with_graphics(s, tier);
+            check(s.ray_tracing == rays && graphics_of(s) == tier, "display: Graphics leave Ray tracing as it is");
+        }
+    }
 
     // What the page says of the monitors: figures only when the game surely
     // goes by them (one monitor; with more, every one below 100 Hz).
@@ -1209,19 +1285,118 @@ void test_display(const fs::path& root) {
 #endif
     check(hertz_text(60000) == "60" && hertz_text(59940) == "60" && hertz_text(99499) == "99" &&
               hertz_text(99500) == "99.5" && hertz_text(99982) == "99.98" && hertz_text(99999) == "99.99" &&
-              hertz_text(99900) == "99.9" && hertz_text(100000) == "100" && hertz_text(143998) == "144",
+              hertz_text(99900) == "99.9" && hertz_text(100000) == "100" && hertz_text(143998) == "144" &&
+              hertz_text(149900) == "149.9" && hertz_text(150000) == "150" && hertz_text(199990) == "199.99" &&
+              hertz_text(239760) == "240",
           "display: refresh rates as said");
-    const auto note = [](std::vector<Monitor> monitors) { return refresh_note(monitors); };
-    check(note({{1080, 60000}}) == "This display refreshes at 60 Hz: the game stays at 60 fps there." &&
-              note({{1080, 99982}}) == "This display refreshes at 99.98 Hz: the game stays at 60 fps there." &&
-              note({{1080, 100000}}).empty() && note({{1080, 144000}}).empty() && note({{1080, 0}}).empty() &&
-              note({}).empty(),
-          "display: the 60 fps note, one monitor");
-    check(note({{1080, 60000}, {2160, 59940}}) == "These displays refresh at 60 Hz: the game stays at 60 fps." &&
-              note({{1080, 60000}, {1440, 75000}}) ==
-                  "These displays refresh at up to 75 Hz: the game stays at 60 fps." &&
-              note({{1080, 60000}, {1440, 144000}}).empty() && note({{1080, 60000}, {1440, 0}}).empty(),
-          "display: the 60 fps note, more monitors");
+    const auto at = [](uint32_t fps, std::vector<Monitor> monitors) { return refresh_note(monitors, fps); };
+    // (With 60 chosen the note says what 120 would: that this display shows no more.)
+    for (const uint32_t fps : {60u, 120u}) {
+        const auto note = [&](std::vector<Monitor> monitors) { return at(fps, std::move(monitors)); };
+        check(note({{1080, 60000}}) == "This display refreshes at 60 Hz: the game stays at 60 fps there." &&
+                  note({{1080, 99982}}) == "This display refreshes at 99.98 Hz: the game stays at 60 fps there." &&
+                  note({{1080, 120000}}).empty() && note({{1080, 144000}}).empty() && note({{1080, 0}}).empty() &&
+                  note({}).empty(),
+              "display: the 60 fps note, one monitor");
+        check(note({{1080, 60000}, {2160, 59940}}) == "These displays refresh at 60 Hz: the game stays at 60 fps." &&
+                  note({{1080, 60000}, {1440, 75000}}) ==
+                      "These displays refresh at up to 75 Hz: the game stays at 60 fps." &&
+                  note({{1080, 60000}, {1440, 144000}}).empty() && note({{1080, 60000}, {1440, 0}}).empty(),
+              "display: the 60 fps note, more monitors");
+    }
+    check(at(180, {{1080, 144000}}) == "This display refreshes at 144 Hz: the game stays at 120 fps there." &&
+              at(240, {{1080, 60000}}) == "This display refreshes at 60 Hz: the game stays at 60 fps there." &&
+              at(240, {{1080, 199990}}) == "This display refreshes at 199.99 Hz: the game stays at 180 fps there." &&
+              at(180, {{1080, 165000}}) ==
+                  "This display refreshes at 165 Hz: it shows at most 165 of the 180 pictures a second." &&
+              at(120, {{1080, 100000}}) ==
+                  "This display refreshes at 100 Hz: it shows at most 100 of the 120 pictures a second." &&
+              at(240, {{1080, 239760}}).empty() && at(180, {{1080, 240000}}).empty() && at(240, {{1080, 0}}).empty() &&
+              at(60, {{1080, 144000}}).empty(),
+          "display: the frame rate's note, one monitor");
+    check(at(240, {{1080, 60000}, {1440, 144000}}) ==
+                  "These displays refresh at up to 144 Hz: the game shows 120 fps at most." &&
+              at(180, {{1080, 60000}, {1440, 165000}}) ==
+                  "These displays refresh at up to 165 Hz: they show at most 165 of the 180 pictures a second." &&
+              at(240, {{1080, 60000}, {1440, 240000}}).empty(),
+          "display: the frame rate's note, more monitors");
+    check(sharpness_choices(50) == std::vector<uint32_t>{0, 25, 50, 75, 100} &&
+              sharpness_choices(30) == std::vector<uint32_t>{0, 25, 30, 50, 75, 100} && sharpness_label(0) == "Off" &&
+              sharpness_label(25) == "25 %" && frame_rate_label(180) == "180 fps",
+          "display: sharpening's steps, a frame rate's label");
+
+    // Upscaling's choices and notes (computers): FSR 4 where offered or already chosen; targets at least the
+    // resolution (a smaller one written by hand kept in its place); a resolution raised past the target moves it.
+    using display::Resolution;
+    using display::Upscaler;
+    check(upscaler_label(Upscaler::kOff) == "Off" && upscaler_label(Upscaler::kFsr3) == "FSR 3" &&
+              upscaler_label(Upscaler::kFsr4) == "FSR 4" &&
+              upscaler_label(Upscaler::kGsr1) == "Snapdragon GSR 1" && upscaler_label(Upscaler::kBilinear) == "Bilinear" &&
+              upscaler_choices({false, true, false}, Upscaler::kOff) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kFsr3} &&
+              upscaler_choices({false, true, true}, Upscaler::kOff) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kFsr3, Upscaler::kFsr4} &&
+              upscaler_choices({false, true, false}, Upscaler::kFsr4) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kFsr3, Upscaler::kFsr4} &&
+              upscaler_choices({true, true, false}, Upscaler::kOff) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kGsr1, Upscaler::kFsr3} &&
+              upscaler_choices({true, false, false}, Upscaler::kGsr1) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kGsr1} &&
+              upscaler_choices({false, true, true}, Upscaler::kGsr1) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kGsr1, Upscaler::kFsr3, Upscaler::kFsr4} &&
+              upscaler_choices({true, false, false}, Upscaler::kBilinear) ==
+                  std::vector<Upscaler>{Upscaler::kOff, Upscaler::kBilinear, Upscaler::kGsr1},
+          "display: the upscalers offered");
+#if defined(__ANDROID__) // (a phone: nothing larger than its Resolution has)
+    check(upscale_target_choices(Resolution::kAuto, Resolution::kAuto) ==
+                  std::vector<Resolution>{Resolution::kAuto, Resolution::k720, Resolution::k1080, Resolution::k1440} &&
+              upscale_target_choices(Resolution::k1080, Resolution::k2160) ==
+                  std::vector<Resolution>{Resolution::kAuto, Resolution::k1080, Resolution::k1440, Resolution::k2160},
+          "display: the upscale targets offered");
+#else
+    check(upscale_target_choices(Resolution::kAuto, Resolution::kAuto) ==
+                  std::vector<Resolution>(std::begin(display::kUpscaleTargets), std::end(display::kUpscaleTargets)) &&
+              upscale_target_choices(Resolution::k360, Resolution::kAuto) ==
+                  std::vector<Resolution>(std::begin(display::kUpscaleTargets), std::end(display::kUpscaleTargets)) &&
+              upscale_target_choices(Resolution::k1080, Resolution::kAuto) ==
+                  std::vector<Resolution>{Resolution::kAuto, Resolution::k1080, Resolution::k1440, Resolution::k2160,
+                                          Resolution::k2880} &&
+              upscale_target_choices(Resolution::k2880, Resolution::kAuto) ==
+                  std::vector<Resolution>{Resolution::kAuto, Resolution::k2880} &&
+              upscale_target_choices(Resolution::k1440, Resolution::k720) ==
+                  std::vector<Resolution>{Resolution::kAuto, Resolution::k720, Resolution::k1440, Resolution::k2160,
+                                          Resolution::k2880},
+          "display: the upscale targets offered");
+#endif
+    check(target_for(Resolution::k1440, Resolution::k1080) == Resolution::k1440 &&
+              target_for(Resolution::k1080, Resolution::k1080) == Resolution::k1080 &&
+              target_for(Resolution::k540, Resolution::k720) == Resolution::k720 &&
+              target_for(Resolution::k2160, Resolution::kAuto) == Resolution::kAuto &&
+              target_for(Resolution::kAuto, Resolution::k720) == Resolution::k720 &&
+              target_for(Resolution::k2880, Resolution::k720) == Resolution::k2880,
+          "display: the target moved up with the resolution");
+    display::Settings up;
+    up.upscaler = Upscaler::kFsr3;
+    const std::string half = "With upscaling, Automatic draws at half of Upscale to's size";
+#if defined(__ANDROID__)
+    const std::string half_of_1440 = "960 × 540", most_of_1440 = "1920 × 1080"; // (a phone: 1920 x 1080 at most)
+#else
+    const std::string half_of_1440 = "1280 × 720", most_of_1440 = "2560 × 1440";
+#endif
+    check(upscaled_automatic_note(up, {{1440, 60000}}) == half + " (" + half_of_1440 + " here)." &&
+              upscaled_automatic_note(up, {{1080, 60000}}) == half + " (960 × 540 here)." &&
+              upscaled_automatic_note(up, {}) == half + "." &&
+              upscaled_automatic_note(up, {{1080, 0}, {1440, 0}}) == half + ".",
+          "display: Automatic with upscaling, the display's target");
+    up.upscale_to = Resolution::k2160;
+    check(upscaled_automatic_note(up, {}) == half + " (1920 × 1080 here)." &&
+              upscaled_automatic_note(up, {{1080, 0}, {1440, 0}}) == half + " (1920 × 1080 here).",
+          "display: Automatic with upscaling, a target chosen");
+    check(upscale_target_note({{1440, 60000}}) == "Automatic on this display: " + most_of_1440 + "." &&
+              upscale_target_note({{1080, 60000}}) == "Automatic on this display: 1920 × 1080." &&
+              upscale_target_note({{1080, 0}, {1440, 0}}) == "Automatic goes by the main display." &&
+              upscale_target_note({}).empty() && upscale_target_note({{0, 60000}}).empty(),
+          "display: Upscale to's Automatic note");
 }
 
 // game.ini as Settings > Game saves it: the player's name, every other line kept.

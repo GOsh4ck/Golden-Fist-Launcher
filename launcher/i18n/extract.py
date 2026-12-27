@@ -29,9 +29,11 @@ CPP_FOLDERS = ('launcher/app', 'launcher/model', 'launcher/ui/src', 'launcher/ui
                'launcher/backend', 'launcher/fighters')
 PYTHON_FILES = ('tools/characters/launcher.py', 'tools/characters/import_character.py',
                 'tools/characters/ttt2char/fighterfile.py', 'tools/characters/ttt2char/source.py',
-                'tools/characters/ttt2char/python_packages.py', 'launcher/windows/backend.py', 'launcher/windows/main.py',
+                'tools/characters/ttt2char/python_packages.py', 'tools/characters/ttt2char/fsr4.py',
+                'tools/characters/ttt2char/dlss5.py',
+                'launcher/windows/backend.py', 'launcher/windows/main.py',
                 'launcher/windows/query.py', 'launcher/windows/self_update.py', 'launcher/windows/setup_game.py',
-                'launcher/windows/build_launcher.py')
+                'launcher/windows/build_launcher.py', 'launcher/windows/vulkan_check.py')
 KEY = re.compile(r'^[A-Za-z0-9_.-]+$')
 PLACEHOLDER = re.compile(r'(?<!\{)\{([A-Za-z0-9_]+)\}')
 

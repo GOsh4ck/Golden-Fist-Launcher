@@ -222,6 +222,20 @@ void Renderer::forget_written(uint32_t address, uint64_t end) {
     }
 }
 
+// In the shader's 32-bit arithmetic, (index + base vertex) * stride + offset,
+// bounded by the size; unaligned words read the next word too.
+bool Renderer::vertex_bytes(const abi::Buffer& b, uint32_t address, uint32_t extent, uint32_t base_vertex, uint32_t first,
+                            uint32_t last, uint64_t& lo, uint64_t& hi) {
+    lo = address, hi = uint64_t{address} + b.size;
+    if (extent == UINT32_MAX) return false;
+    const uint64_t v0 = uint64_t{first} + base_vertex, v1 = uint64_t{last} + base_vertex;
+    const uint64_t top = v1 * b.stride + extent;
+    if (v1 > UINT32_MAX || top > UINT32_MAX) return false;
+    lo = (address + v0 * b.stride) & ~uint64_t{3};
+    hi = address + std::min<uint64_t>(top, b.size) + (((address | b.stride) & 3) != 0 ? 4 : 0);
+    return true;
+}
+
 // The vertex buffers of a draw (first..last its vertex indices) read from
 // video memory where stream-out wrote all they can fetch recently; the
 // ranges that read guest memory over a shadow go to `reads`.
@@ -233,20 +247,8 @@ void Renderer::redirect_vertex_buffers(const ShaderModule* vs, abi::DrawConstant
         abi::Buffer& b = dc.vb[n];
         const uint32_t a = vb_address[n];
         if (extent == 0 || b.size == 0 || first > last) continue;
-        // What its fetches can read: in the shader's 32-bit arithmetic,
-        // (index + base vertex) * stride + offset, bounded by the size;
-        // unaligned words read the next word too.
-        uint64_t lo = a, hi = uint64_t{a} + b.size;
-        bool predicted = false;
-        if (extent != UINT32_MAX) {
-            const uint64_t v0 = uint64_t{first} + dc.base_vertex, v1 = uint64_t{last} + dc.base_vertex;
-            const uint64_t top = v1 * b.stride + extent;
-            if (v1 <= UINT32_MAX && top <= UINT32_MAX) {
-                lo = (a + v0 * b.stride) & ~uint64_t{3};
-                hi = a + std::min<uint64_t>(top, b.size) + (((a | b.stride) & 3) != 0 ? 4 : 0);
-                predicted = true;
-            }
-        }
+        uint64_t lo, hi;
+        const bool predicted = vertex_bytes(b, a, extent, dc.base_vertex, first, last, lo, hi);
         if (lo >= hi) continue; // (nothing in bounds: no reads)
         if (!touches_shadow(a, hi)) {
             if (stream_out_draw) shadow_stats_.vertex_bytes += hi - lo;
@@ -492,6 +494,7 @@ void Renderer::update_shadows() {
         for (StreamShadow* s : drop) {
             const auto it = std::find_if(shadows_.begin(), shadows_.end(), [&](const auto& p) { return p.get() == s; });
             if (it == shadows_.end()) continue;
+            ray_let_go((*it)->buffer);
             ctx_.destroy_buffer((*it)->buffer);
             shadows_.erase(it);
         }
@@ -508,7 +511,7 @@ void Renderer::update_shadows() {
         if (total + size <= kShadowBudget && ctx_.video_memory_left() >= size + kVideoHeadroom) {
             b = ctx_.try_create_buffer(size,
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT | ctx_.build_input(),
                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         }
         // (Its addresses keep guest memory's low bits, which shaders use.)

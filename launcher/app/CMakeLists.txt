@@ -12,6 +12,15 @@ if(NOT WIN32)
         PATTERN __pycache__ EXCLUDE
         PATTERN .pytest_cache EXCLUDE
         PATTERN "*.pyc" EXCLUDE)
+    # What Get Neural Rendering builds on an x86-64 player's PC (ttt2char/dlss5.py): our plugin's sources and the
+    # header it shares with the game, laid out as in the repository.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/nr/ DESTINATION share/ttt2/dlss5/plugins/nr
+            PATTERN __pycache__ EXCLUDE
+            PATTERN "*.pyc" EXCLUDE)
+        install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/gpu/vulkan/nr_plugin.h
+            DESTINATION share/ttt2/dlss5/runtime/src/gpu/vulkan)
+    endif()
     # The launcher's catalogs and their reader, for the importer's texts (ttt2char/texts.py: ../i18n beside it).
     install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../i18n/launcher_texts.py DESTINATION share/ttt2/i18n)
     install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../i18n/ DESTINATION share/ttt2/i18n FILES_MATCHING PATTERN "*.txt"
@@ -182,26 +191,28 @@ if(TTT2_BASH AND Python3_Interpreter_FOUND)
         COMMAND ${TTT2_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/frames.sh $<TARGET_FILE:ttt2-launcher>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/stub ${CMAKE_CURRENT_BINARY_DIR}/frames ${Python3_EXECUTABLE})
     list(APPEND _app_tests launcher_app_frames)
-    # (About 3.5 minutes on 4 cores: large windows drawn by the software renderer.)
-    set_tests_properties(launcher_app_frames PROPERTIES TIMEOUT 900)
+    # (Their time: the launcher's test clock, frames no picture is taken of not rasterized (tests_hooks.cpp). On CI,
+    # four tests at a time on 4 CPUs: screens 3.6 minutes, frames 2.4, fighters_file 0.5; the timeouts about three
+    # times that, so that a run that grows says so. COST: started first in ctest -j.)
+    set_tests_properties(launcher_app_frames PROPERTIES TIMEOUT 420 COST 60)
     # Fighters and Settings (choosing a key, Add/Remove/Cancel): tests/screens.sh.
     add_test(NAME launcher_app_screens
         COMMAND ${TTT2_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/screens.sh $<TARGET_FILE:ttt2-launcher>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/stub ${CMAKE_CURRENT_BINARY_DIR}/screens ${Python3_EXECUTABLE})
     list(APPEND _app_tests launcher_app_screens)
-    set_tests_properties(launcher_app_screens PROPERTIES TIMEOUT 1800)
+    set_tests_properties(launcher_app_screens PROPERTIES TIMEOUT 600 COST 100)
     # Fighters exported to a file and imported from it: tests/fighters_file.sh.
     add_test(NAME launcher_app_fighters_file
         COMMAND ${TTT2_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fighters_file.sh $<TARGET_FILE:ttt2-launcher>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/stub ${CMAKE_CURRENT_BINARY_DIR}/fighters-file ${Python3_EXECUTABLE})
     list(APPEND _app_tests launcher_app_fighters_file)
-    set_tests_properties(launcher_app_fighters_file PROPERTIES TIMEOUT 900)
+    set_tests_properties(launcher_app_fighters_file PROPERTIES TIMEOUT 120 COST 15)
     # The sounds as heard: SDL's disk audio driver into files, Sound on / off / its button / Play.
     add_test(NAME launcher_app_sounds
         COMMAND ${TTT2_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/sounds.sh $<TARGET_FILE:ttt2-launcher>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/stub ${CMAKE_CURRENT_BINARY_DIR}/sounds ${Python3_EXECUTABLE})
     list(APPEND _app_tests launcher_app_sounds)
-    set_tests_properties(launcher_app_sounds PROPERTIES TIMEOUT 300)
+    set_tests_properties(launcher_app_sounds PROPERTIES TIMEOUT 300 COST 35)
     # The update's way back: an update to a version that breaks before its first frame (tests/way_back).
     find_program(TTT2_CURL curl)
     if(TTT2_CURL)
@@ -234,6 +245,6 @@ if(TTT2_BASH AND Python3_Interpreter_FOUND)
         COMMAND ${TTT2_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/idle.sh $<TARGET_FILE:ttt2-launcher>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/stub ${CMAKE_CURRENT_BINARY_DIR}/idle ${Python3_EXECUTABLE})
     list(APPEND _app_tests launcher_app_idle)
-    set_tests_properties(launcher_app_idle PROPERTIES TIMEOUT 180)
+    set_tests_properties(launcher_app_idle PROPERTIES TIMEOUT 180 COST 30)
 endif()
 set_tests_properties(${_app_tests} PROPERTIES LABELS launcher)

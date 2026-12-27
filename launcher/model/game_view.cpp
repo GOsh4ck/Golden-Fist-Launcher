@@ -217,7 +217,8 @@ void installed(const Facts& facts, GameView& v) {
         v.body.push_back(l);
     } else if (update) {
         Line l = note_line(Icon::kInfo,
-                           facts.game_built.empty()
+                           facts.no_program ? again
+                           : facts.game_built.empty()
                                ? tr("game.not_built_here", "This game program was not built by the launcher. Update "
                                                            "builds it again from the game in its folder.")
                            : facts.caps.windows
@@ -777,6 +778,35 @@ Dialog remove_all_view(const Facts& facts, const std::string& game) {
     r.destructive = true;
     d.buttons.push_back(r);
     d.cancel = d.default_id = "remove-all-cancel";
+    return d;
+}
+
+Dialog remove_made_view(const Facts& facts, Made what, uint64_t frees) {
+    Dialog d;
+    d.id = "remove-made";
+    const bool fsr4 = what == Made::kFsr4;
+    d.title = fsr4 ? tr("dialog.remove_fsr4_title", "Remove FSR 4?")
+                   : tr("dialog.remove_dlss5_title", "Remove Neural Rendering?");
+    d.text = fsr4 ? tr("dialog.remove_fsr4_text", "Its files are deleted from this PC. With Upscaling on FSR 4, the "
+                                                       "game then uses FSR 3.")
+                  : tr("dialog.remove_dlss5_text", "It is turned off, and its files are deleted from this PC.");
+    // (What happens, line by line, the blue side's: deleted, from where, what stays, how it comes back.)
+    d.lines.push_back(text_line(tr("dialog.remove_made_files", "Its files, and what was downloaded and prepared for "
+                                                               "them. This frees {size}. The folder:",
+                                   {{"size", pack_size(frees)}})));
+    d.lines.push_back(text_line(shown_path(fsr4 ? facts.fsr4.folder : facts.dlss5.folder), Tone::kPath));
+    d.lines.push_back(text_line(
+        fsr4 ? tr("dialog.remove_fsr4_stays", "Upscaling stays as you set it. Files the launcher did not make stay too.")
+             : tr("dialog.remove_dlss5_stays", "Your own nvngx_dlssnr.dll is not touched. Files the launcher did not make "
+                                               "stay too.")));
+    d.lines.push_back(text_line(fsr4 ? tr("dialog.remove_fsr4_later", "Get FSR 4 brings it back.")
+                                     : tr("dialog.remove_dlss5_later", "Get Neural Rendering brings it back, with your "
+                                                                       "nvngx_dlssnr.dll.")));
+    d.buttons.push_back(button("remove-made-cancel", tr("common.cancel", "Cancel")));
+    Action r = button("remove-made-confirm", tr("chars.remove", "Remove"));
+    r.destructive = true;
+    d.buttons.push_back(r);
+    d.cancel = d.default_id = "remove-made-cancel";
     return d;
 }
 

@@ -247,6 +247,8 @@ enum Opcode : uint32_t {
     kHleResolveColor = 0x06,
     kHleExpandDepth = 0x07,
     kHleConvertDepth = 0x08,
+    kHleFighterHeads = 0x09, // gpu.h: FighterHeads
+    kHleUnseen = 0x0A,       // what follows is not to be drawn, only got ready (gx2::send_unseen)
 
     kNop = 0x10,
     kSetPredication = 0x20,

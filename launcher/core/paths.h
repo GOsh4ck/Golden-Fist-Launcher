@@ -100,6 +100,8 @@ std::optional<fs::path> desktop_program(std::string_view entry);
 // (<folder>/.ttt2-build), empty when unknown.
 std::string kit_version(const fs::path& kit);
 std::string built_version(const fs::path& folder);
+// Whether the install's game program is there and not empty.
+bool has_program(const fs::path& folder);
 
 // A program found in $PATH, as a shell would; none when not found.
 std::optional<fs::path> find_in_path(std::string_view name);

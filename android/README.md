@@ -54,7 +54,12 @@ Both scripts print their usage with `--help`.
   always the game's. In the background the game keeps no surface and holds still (no vertical blanks for its main
   loop, no sound frames: it costs no processor time there); back in front it makes a new surface and goes on.
 - **GPU check** (`runtime/src/android/gpu_check.cpp`, its own process so that a driver crash ends only it): the
-  driver, its Vulkan version, each feature the renderer needs, the ways around what is missing, and a verdict. The
+  driver, its Vulkan version, each feature the renderer needs, the ways around what is missing, whether the GPU shares
+  the processor's caches (`runtime/src/gpu/vulkan/guest_memory_type.h`, the rule the game takes its memory by; "written
+  back by hand" is slower, not wrong), whether the light by
+  rays can run (`runtime/src/gpu/vulkan/ray_needs.h`; Settings > Display > Ray tracing reads that line), and a verdict. It
+  runs once, and again when the app is updated or another Vulkan driver is chosen (the report's first line and its
+  "Vulkan driver in Settings:" say what it is of). The
   game's own log says which ways it took. It ends with the game's first system calls (the memory-order `prctl`,
   the fast-cores `sched_setattr`), made the game's way: every process of an app runs under Android's system-call
   filter, so the check shows they are allowed. It is exported (it only shows a report), so
@@ -70,7 +75,8 @@ Both scripts print their usage with `--help`.
   process ends there (a mark in `files/logs` left behind), or the game stops before its first frame (no swapchain
   line in its log), the game takes Automatic, `android.ini` is set back to `auto`, and the game (a toast) and the
   launcher say why (`files/drivers/fallback.txt`). A driver that made no swapchain, in a game the player left, only
-  sets the setting back. Each driver keeps its own pipeline cache (`pipelines-KEY.bin` beside `pipelines.bin`,
+  sets the setting back. With Automatic or the phone's own driver there is nothing to fall back to: a game that gets
+  no swapchain ends, and the launcher says "No picture". Each driver keeps its own pipeline cache (`pipelines-KEY.bin` beside `pipelines.bin`,
   swapped as the driver changes), so Prepare shaders makes the pipelines for the driver the game will take. The
   game's log names the driver (`ttt2: Vulkan: from custom driver "NAME" (...)`).
 - **A game program from elsewhere** (the Import button's picker, or the shared-storage folder above) is checked

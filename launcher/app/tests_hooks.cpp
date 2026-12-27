@@ -4,6 +4,12 @@
 // TTT2_LAUNCHER_TEST_SHOTS (00-start, NN-<label>, -running at half the progress, -stopping when a test cancels);
 // TTT2_LAUNCHER_TEST_CANCEL=<fraction> and TTT2_LAUNCHER_TEST_CANCEL_FILE=<file> press Cancel. --screenshot saves
 // the window once the actions are done and everything has settled, then quits.
+//
+// The test clock (offscreen runs; TTT2_LAUNCHER_TEST_REAL_TIME=1 keeps real time): while nothing real is under way
+// (no program, thread, task, game or update, no step waiting for one), the time is the run's own: 1/60 s a frame while
+// anything moves, else straight on to what the step waits for (the 400 ms, a wait:). Real time otherwise, from
+// there. Frames no picture is taken of are dry: worked out, audited and painted as ever, but not rasterized (SDL's
+// software renderer was nearly all of a run's time).
 
 #include "app.h"
 #include "utf8_path.h"
@@ -38,7 +44,8 @@ std::string one_line(std::string s) {
 bool is_task_action(const std::string& n) {
     return n == "update" || n == "update-launcher" || n == "update-everything" || n == "update-continued" ||
            n == "add" || n == "add-all-base" || n == "add-all" ||
-           n == "add-all-owned" || n == "remove" || n == "remove-all" || n == "uninstall" || n == "get-packages";
+           n == "add-all-owned" || n == "remove" || n == "remove-all" || n == "uninstall" || n == "get-packages" ||
+           n == "get-fsr4" || n == "get-dlss5" || n == "remove-fsr4" || n == "remove-dlss5";
 }
 
 } // namespace
@@ -72,8 +79,60 @@ bool App::test_layout(const std::string& n, const std::vector<std::string>& args
     return std::fabs(a.y - b.y) <= .5f;
 }
 
+namespace {
+constexpr double kSettle = 0.4;        // nothing busy that long (and two frames): settled
+constexpr double kTestFrame = 1.0 / 60; // the test clock's frame while anything moves
+} // namespace
+
 bool App::settled(double t) const {
-    return t - idle_since_ >= 0.4 && frames_idle_ >= 2;
+    return t - idle_since_ >= kSettle && frames_idle_ >= 2;
+}
+
+// (The browser reading its places, a folder, its folders' counts: off the UI thread.)
+bool App::test_reading() const {
+    return picker_ && (picker_->loading || picker_->counting || !picker_->places_ready);
+}
+
+// Anything that keeps a step from being settled: under way or moving.
+bool App::test_busy(double t) const {
+    return model_->busy() || working_ > 0 || stage_->animating() || wipe_->active(t) || readouts_animating(t) ||
+           !test_raw_.empty() || test_reading();
+}
+
+bool App::test_real_work(double t) const {
+    return model_->busy() || model_->task().running() || model_->in_update() || model_->facts().game_running ||
+           model_->next_tick(t) < 1e17 || working_ > 0 || test_reading() || test_quit_ == 1 ||
+           (test_wait_ != TestWait::kNone && test_wait_ != TestWait::kSettle && test_wait_ != TestWait::kTime);
+}
+
+// After each turn of the loop. (--frames holds and steps the clock itself while it captures.)
+void App::test_clock(double t) {
+    if (capturing_) return;
+    if (test_real_work(t)) {
+        if (clock_.held()) clock_.release();
+        return;
+    }
+    double next = t + kTestFrame;
+    // (Nothing moved on the last frame: on to what the step waits for. A frame still comes first.)
+    if (frames_idle_ > 0) next = std::max(next, test_wait_ == TestWait::kTime ? test_until_ : idle_since_ + kSettle);
+    clock_.hold(next);
+}
+
+// Whole (rasterized): the first frame, --ui-smoke-test's, and those pictures are taken of. --frames' capture: its
+// frames at the times asked for, then the frame it ends on (settled, or at ten seconds). Before it, and in a run with
+// TTT2_LAUNCHER_TEST_SHOTS or --screenshot: each frame once nothing moved on the last one nor moves now (a step's
+// picture, --screenshot's, the frame a wipe keeps of the screen it leaves), and with TTT2_LAUNCHER_TEST_SHOTS every
+// frame while something real is under way (a task's pictures: at half the progress, Quit's, Stopping's). A run
+// without pictures has no other whole frame.
+bool App::test_dry(double t) const {
+    if (!test_clock_ || first_ || !o_.smoke.empty()) return false;
+    if (capturing_) {
+        if (capture_i_ < o_.frames_at.size()) return t + 1e-6 < capture_t0_ + o_.frames_at[capture_i_] / 1000.0;
+        return t - capture_t0_ < 10 && (frames_idle_ == 0 || test_busy(t));
+    }
+    if (o_.shots.empty() && o_.screenshot.empty() && o_.frames.empty()) return true;
+    if (!o_.shots.empty() && test_real_work(t)) return false;
+    return frames_idle_ == 0 || test_busy(t);
 }
 
 // --ui-smoke-test FILE (CI's source ZIP check, build_launcher.py) / TTT2_LAUNCHER_TEST_SMOKE (a start as a player's):
@@ -290,7 +349,10 @@ void App::test_capture(double t) {
         return;
     }
     if (!settled(t) && t - capture_t0_ < 10) {
-        clock_.hold(t + 1.0 / 60);
+        // (The test clock, nothing moved on the last frame: on to the 400 ms.)
+        double next = t + 1.0 / 60;
+        if (test_clock_ && frames_idle_ > 0) next = std::max(next, std::min(idle_since_ + kSettle, capture_t0_ + 10));
+        clock_.hold(next);
         return;
     }
     check("idle");
@@ -460,11 +522,7 @@ bool App::test_input(const std::string& name, const std::vector<std::string>& ar
 }
 
 void App::test_tick(double t) {
-    // (The browser reading its places, a folder, its folders' counts: off the UI thread.)
-    const bool reading = picker_ && (picker_->loading || picker_->counting || !picker_->places_ready);
-    const bool busy = model_->busy() || working_ > 0 || stage_->animating() || wipe_->active(t) ||
-                      readouts_animating(t) || !test_raw_.empty() || reading;
-    if (busy) {
+    if (test_busy(t)) {
         idle_since_ = t;
         frames_idle_ = 0;
     } else {
@@ -588,6 +646,7 @@ void App::test_tick(double t) {
         const std::optional<m::Dialog> asked = model_->view().dialog;
         if (asked && asked->id == "remove-all") handle(model_->activate("remove-all-confirm", t));
         if (asked && asked->id == "remove") handle(model_->activate("remove-confirm", t));
+        if (asked && asked->id == "remove-made") handle(model_->activate("remove-made-confirm", t));
         // (Home's UPDATE on Windows asks the files first, a check before each part's task: under way, not ended.)
         if (model_->task().running() || working_ > 0 || model_->in_update()) {
             test_wait_ = TestWait::kTask;
@@ -609,10 +668,25 @@ void App::test_tick(double t) {
         test_task_seen_ = model_->in_update() || model_->update_shown();
         test_until_ = t + 60;
         test_wait_ = TestWait::kTask;
-    } else if (n == "update" || n == "get-packages" || n == "update-launcher" || n == "update-everything") {
+    } else if (n == "update" || n == "get-packages" || n == "get-fsr4" || n == "update-launcher" ||
+               n == "update-everything" || n == "remove-fsr4" || n == "remove-dlss5") {
         if (n == "update" && model_->facts().install.state != InstallState::kInstalled)
             return test_said(false, "no complete install to update");
         task_step(n);
+    } else if (n == "get-dlss5") {
+        if (args.empty()) {
+            task_step(n);
+        } else {
+            handle(model_->chosen_copy(m::kDlss5Dll, utf8_path(arg), t));
+            if (model_->task().running()) test_wait_ = TestWait::kTask;
+            else test_said(false, model_->said());
+        }
+    } else if (n == "dlss5") {
+        if (model_->page() != m::Page::kSettings) go(Screen::kSettings);
+        if (model_->display().settings().dlss5 != (arg == "on")) handle(model_->activate(n, t));
+        const display::Loaded back = display::load(display_file_);
+        test_said(back.error.empty() && back.settings.dlss5 == (arg == "on"),
+                  back.settings.dlss5 == (arg == "on") ? m::display_summary(back.settings) : model_->said());
     } else if (n == "add") {
         if (args.size() != 1) return test_said(false, "only one character at a time in this version");
         task_step("fighter:" + arg);
@@ -723,15 +797,51 @@ void App::test_tick(double t) {
     } else if (n == "reset-keys") {
         handle(model_->activate("restore-keys", t));
         test_said(true, model_->said());
-    } else if (n == "fullscreen" || n == "interpolation" || n == "input-delay" || n == "async-shaders" ||
-               n == "precompile-shaders" || n == "resolution" || n == "picture") {
+    } else if (n == "fullscreen" || n == "input-delay" || n == "async-shaders" ||
+               n == "precompile-shaders" || n == "resolution" || n == "picture" || n == "upscaler" ||
+               n == "upscale-to" || n == "extra-frames" || n == "frame-rate" || n == "sharpness" ||
+               n == "ray-tracing") {
         if (model_->page() != m::Page::kSettings) go(Screen::kSettings);
         const display::Settings& s = model_->display().settings();
-        if (n == "resolution") {
+        if (n == "upscaler" || n == "upscale-to") {
+            // (As the row's list has it: the system's upscalers, the targets at least Resolution's size. Refused as
+            // the row refuses: Upscale to while upscaling is off.)
+            int index = -1;
+            if (n == "upscaler") {
+                const auto all = launcher::upscaler_choices(model_->facts().caps.upscalers(), s.upscaler);
+                const auto u = display::upscaler_named(arg);
+                const auto it = u ? std::find(all.begin(), all.end(), *u) : all.end();
+                index = it == all.end() ? -1 : static_cast<int>(it - all.begin());
+            } else {
+                const auto all = launcher::upscale_target_choices(s.resolution, s.upscale_to);
+                const auto target = display::upscale_target_named(arg);
+                const auto it = target ? std::find(all.begin(), all.end(), *target) : all.end();
+                index = it == all.end() ? -1 : static_cast<int>(it - all.begin());
+            }
+            if (index < 0) return test_said(false, "no " + n + " " + arg + " offered");
+            handle(model_->choose(n, index, t));
+            if (!model_->said().empty()) return test_said(false, model_->said());
+        } else if (n == "resolution") {
             const auto r = display::resolution_named(arg).value_or(display::Resolution::kAuto);
             const auto& all = display::kResolutions;
             handle(model_->choose("resolution",
                                   static_cast<int>(std::find(std::begin(all), std::end(all), r) - std::begin(all)), t));
+        } else if (n == "frame-rate") {
+            const auto& all = display::kFrameRates;
+            const auto it = std::find(std::begin(all), std::end(all), static_cast<uint32_t>(std::atoi(arg.c_str())));
+            if (it == std::end(all)) return test_said(false, "no frame-rate " + arg + " offered"); // (a phone: 180)
+            handle(model_->choose(n, static_cast<int>(it - std::begin(all)), t));
+        } else if (n == "sharpness") {
+            const auto all = launcher::sharpness_choices(s.sharpness);
+            const auto it = std::find(all.begin(), all.end(), static_cast<uint32_t>(std::atoi(arg.c_str())));
+            handle(model_->choose(n, it == all.end() ? -1 : static_cast<int>(it - all.begin()), t));
+            if (!model_->said().empty()) return test_said(false, model_->said());
+        } else if (n == "ray-tracing") {
+            handle(model_->choose(n, static_cast<int>(display::ray_tracing_named(arg).value_or(display::RayTracing::kOff)), t));
+            if (!model_->said().empty()) return test_said(false, model_->said());
+        } else if (n == "extra-frames") {
+            handle(model_->choose(n, arg == "fsr" ? 1 : 0, t));
+            if (!model_->said().empty()) return test_said(false, model_->said());
         } else if (n == "picture") {
             const auto p = display::picture_named(arg).value_or(display::Picture::kFill);
             const auto& all = display::kPictures;
@@ -739,7 +849,6 @@ void App::test_tick(double t) {
                                   static_cast<int>(std::find(std::begin(all), std::end(all), p) - std::begin(all)), t));
         } else {
             const bool on = n == "fullscreen"      ? s.fullscreen
-                            : n == "interpolation" ? s.interpolation
                             : n == "input-delay"   ? s.input_delay
                             : n == "async-shaders" ? s.async_shaders
                                                    : s.precompile_shaders;

@@ -167,6 +167,7 @@ private:
     void toast(const std::string& title, const std::string& text, bool bad = true);
     void run_preflight(const fs::path& game, const fs::path& folder, uint64_t generation);
     void run_uninstall(const fs::path& folder, UninstallOptions options);
+    void run_remove_made(Made what, const MadePlaces& places);
     // Work on a thread of its own, joined at the end (the preflight, the uninstall); threads that have ended are
     // joined and forgotten whenever another one starts.
     void spawn(std::function<void()> work);
@@ -211,6 +212,7 @@ private:
     void home_first_run(const ui::Box& crimson, const ui::Box& blue);
     void home_unfinished(const ui::Box& crimson, const ui::Box& blue);
     void home_preflight(const ui::Box& crimson, const ui::Box& blue);
+    void home_errors();
     void home_setup(const ui::Box& crimson, const ui::Box& blue); // Windows before Set Up Game
     void more_view();                                                 // Windows' More, drilled into from Home
     void more_describe();
@@ -327,6 +329,14 @@ private:
     // ---- tests (tests_hooks.cpp)
     void test_tick(double now);
     bool settled(double now) const;
+    // The test clock (tests_hooks.cpp): whether something real is under way (a program, a thread, a task, the game,
+    // an update, a step waiting for one); whether anything keeps a step from being settled; after each turn of the
+    // loop (after test_tick), the time moved on; whether a frame can be dry (no picture is taken of it).
+    bool test_real_work(double now) const;
+    bool test_busy(double now) const;
+    bool test_reading() const;
+    void test_clock(double now);
+    bool test_dry(double now) const;
     void shot(const std::string& name);
     void test_said(bool ok, const std::string& message);
     void test_watch_task();
@@ -450,6 +460,7 @@ private:
     std::string home_primary_; // Home's slab's id last drawn (Play, Update, Install, ...)
     double update_scroll_since_ = -1; // when UPDATE's parts came on the blue side (scrolled to for a moment)
     size_t update_parts_seen_ = 0;
+    std::string error_shown_; // the game's error Home has brought into view (home_errors)
     std::string pending_choose_;  // kChooseGame's purpose ("" install, "resume")
     fs::path slot_folder_;        // where the install goes (first run's second slot)
     std::string toast_title_, toast_text_;
@@ -492,6 +503,7 @@ private:
 #endif
     bool transfer_shown_ = false;                    // Import's or Export's page is open
     std::string transfer_opener_;                    // what it was opened from ("import-file", "export-file")
+    fs::path dlss5_folder_;                          // where DLSS 5's DLL was chosen last
     fs::path fighters_folder_;                       // where a file of fighters was chosen or made last
     // Settings
     std::string settings_section_ = "game";    // game / display / keyboard / launcher / folders
@@ -562,6 +574,8 @@ private:
     bool capturing_ = false;
     double capture_t0_ = 0;
     size_t capture_i_ = 0;
+    bool test_clock_ = false;  // the test clock runs (offscreen test runs, unless TTT2_LAUNCHER_TEST_REAL_TIME)
+    bool dried_ = false;       // a dry frame since the last whole one
     std::vector<std::string> audit_seen_;
     int audit_failures_ = 0;
     std::string audit_where_;  // what the audit lines name (the test step)

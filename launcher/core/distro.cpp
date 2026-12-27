@@ -2,6 +2,7 @@
 // system.h): the processor features a cpuinfo text lacks, os-release, and
 // the package manager's commands for the hints. (system.cpp: Linux's own.)
 
+#include "host/x86_features.h"
 #include "i18n.h"
 #include "system.h"
 
@@ -41,14 +42,6 @@ Family family(const Distro& distro) {
 
 std::vector<std::string> missing_cpu_features(std::string_view cpuinfo, Processor processor) {
     if (processor == Processor::aarch64) return {};
-    // x86-64-v2 and v3 (v1 is any x86-64), as the kernel names them, and as
-    // people know them.
-    static const std::pair<const char*, const char*> kFeatures[] = {
-        {"cx16", "CMPXCHG16B"}, {"lahf_lm", "LAHF"}, {"popcnt", "POPCNT"}, {"pni", "SSE3"},
-        {"ssse3", "SSSE3"},     {"sse4_1", "SSE4.1"}, {"sse4_2", "SSE4.2"}, {"avx", "AVX"},
-        {"avx2", "AVX2"},       {"bmi1", "BMI1"},    {"bmi2", "BMI2"},     {"f16c", "F16C"},
-        {"fma", "FMA"},         {"abm", "LZCNT"},    {"movbe", "MOVBE"},   {"xsave", "XSAVE"},
-    };
     std::set<std::string> flags;
     std::istringstream in{std::string(cpuinfo)};
     std::string line;
@@ -61,8 +54,8 @@ std::vector<std::string> missing_cpu_features(std::string_view cpuinfo, Processo
         break; // (every processor lists the same)
     }
     std::vector<std::string> missing;
-    for (const auto& [flag, name] : kFeatures) {
-        if (!flags.contains(flag)) missing.push_back(name);
+    for (const cafe::host::x86::Feature& f : cafe::host::x86::kV3) {
+        if (!flags.contains(f.flag)) missing.push_back(f.name);
     }
     return missing;
 }
@@ -118,6 +111,7 @@ std::string install_command(const Distro& distro, const std::vector<Package>& pa
         {Package::kNumpy, {"python-numpy", "python3-numpy", "python3-numpy", "python3-numpy"}},
         {Package::kPillow, {"python-pillow", "python3-pil", "python3-pillow", "python3-Pillow"}},
         {Package::kGamescope, {"gamescope", "gamescope", "gamescope", "gamescope"}},
+        {Package::kXwayland, {"xorg-xwayland", "xwayland", "xorg-x11-server-Xwayland", "xwayland"}},
         {Package::kPactl, {"libpulse", "pulseaudio-utils", "pulseaudio-utils", "pulseaudio-utils"}},
         {Package::kMingw, {"mingw-w64-gcc", "gcc-mingw-w64-x86-64", "mingw64-gcc", "mingw64-cross-gcc"}},
         {Package::kCurl, {"curl", "curl", "curl", "curl"}},

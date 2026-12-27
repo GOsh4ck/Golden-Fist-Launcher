@@ -248,6 +248,13 @@ uint64_t free_space(fs::path folder) {
     return static_cast<uint64_t>(s.f_bavail) * s.f_frsize;
 }
 
+std::string cannot_write(const fs::path& folder) {
+    const fs::path there = existing(folder);
+    if (::access(there.c_str(), W_OK | X_OK) == 0) return {};
+    const std::string why = std::strerror(errno);
+    return "cannot write in " + there.string() + ": " + why;
+}
+
 bool same_file_system(const fs::path& a, const fs::path& b) {
     struct stat sa {}, sb {};
     return ::stat(existing(a).c_str(), &sa) == 0 && ::stat(existing(b).c_str(), &sb) == 0 && sa.st_dev == sb.st_dev;

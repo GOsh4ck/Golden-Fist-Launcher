@@ -2,15 +2,20 @@
 // per-draw constants and resources, index conversion, and the draw.
 
 #include "gpu/vulkan/renderer.h"
+#include "gpu/vulkan/write_behind.h"
 
 #include "gpu/gpu.h"
 #include "gpu/latte.h"
+#include "gpu/light_wait.h"
 #include "gpu/looks.h"
 #include "gpu/screen_cover.h"
+#include "gpu/stage_scene.h"
 #include "gpu/still_draws.h"
 #include "gx2/types.h"
+#include "latte/shadow_lookup.h"
 
 #include "cafe/runtime.h"
+#include "host/background_thread.h"
 
 #include <shaderc/shaderc.h>
 
@@ -133,7 +138,8 @@ struct PipelineKey {
 
 // ~/.cache/ttt2 (or $XDG_CACHE_HOME/ttt2): compiled shaders and pipelines.
 std::filesystem::path cache_directory() {
-    static const std::filesystem::path dir = [] {
+    // (Never taken down: cache_writer()'s thread may still use it as the process ends.)
+    static const std::filesystem::path& dir = *new std::filesystem::path([] {
         std::filesystem::path d;
 #ifdef _WIN32
         if (const char* x = std::getenv("LOCALAPPDATA"); x && *x) d = std::filesystem::path(x) / "TTT2Ultimate/cache";
@@ -147,8 +153,15 @@ std::filesystem::path cache_directory() {
         std::error_code ec;
         std::filesystem::create_directories(d / "spirv", ec);
         return ec ? std::filesystem::path() : d;
-    }();
+    }());
     return dir;
+}
+
+// The files the game writes into it while it runs, on a thread of their own.
+// (Never taken down: the game ends with the process.)
+WriteBehind& cache_writer() {
+    static WriteBehind& writer = *new WriteBehind;
+    return writer;
 }
 
 std::vector<uint32_t> load_cached_spirv(uint64_t key) {
@@ -171,11 +184,7 @@ void store_cached_spirv(uint64_t key, const std::vector<uint32_t>& code) {
     if (cache_directory().empty()) return;
     char name[32];
     std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(key));
-    const std::filesystem::path path = cache_directory() / "spirv" / name;
-    std::ofstream(path.string() + ".tmp", std::ios::binary)
-        .write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size() * 4));
-    std::error_code ec;
-    std::filesystem::rename(path.string() + ".tmp", path, ec);
+    write_file(cache_directory() / "spirv" / name, ".tmp", code.data(), code.size() * 4);
 }
 
 const char* dump_directory() {
@@ -215,10 +224,11 @@ VkShaderModule compile_module(VkDevice device, shaderc_compiler* compiler, shade
         return VK_NULL_HANDLE;
     }
     const auto* bytes = reinterpret_cast<const uint32_t*>(shaderc_result_get_bytes(result));
-    const std::vector<uint32_t> spirv(bytes, bytes + shaderc_result_get_length(result) / 4);
+    std::vector<uint32_t> spirv(bytes, bytes + shaderc_result_get_length(result) / 4);
     shaderc_result_release(result);
-    store_cached_spirv(glsl_hash, spirv);
-    return create_module(device, spirv);
+    const VkShaderModule module = create_module(device, spirv);
+    cache_writer().submit([glsl_hash, spirv = std::move(spirv)] { store_cached_spirv(glsl_hash, spirv); });
+    return module;
 }
 
 VkPipelineLayout create_layout(const Context& ctx, uint32_t vs_textures, uint32_t ps_textures, bool vs_registers,
@@ -289,13 +299,16 @@ VkPipelineCache open_pipeline_cache(VkDevice device) {
 
 void write_pipeline_cache(VkDevice device, VkPipelineCache cache) {
     size_t size = 0;
-    if (vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
-    std::vector<char> data(size);
-    if (vkGetPipelineCacheData(device, cache, &size, data.data()) != VK_SUCCESS) return;
-    const std::filesystem::path path = cache_directory() / "pipelines.bin";
-    std::ofstream(path.string() + ".tmp", std::ios::binary).write(data.data(), static_cast<std::streamsize>(size));
-    std::error_code ec;
-    std::filesystem::rename(path.string() + ".tmp", path, ec);
+    std::vector<char> data;
+    // (Pipelines other threads make meanwhile may add to it between the calls.)
+    for (int tries = 0;; ++tries) {
+        if (vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
+        data.resize(size);
+        const VkResult r = vkGetPipelineCacheData(device, cache, &size, data.data());
+        if (r == VK_SUCCESS) break;
+        if (r != VK_INCOMPLETE || tries == 4) return;
+    }
+    write_file(cache_directory() / "pipelines.bin", ".tmp", data.data(), size);
 }
 
 // pipelines.list, in the cache directory: where versions before the
@@ -479,6 +492,12 @@ std::string pipeline_statistics(VkDevice device, VkPipeline pipeline) {
 // draw uses is still what the renderer translates for it, so a stale or wrong
 // record costs time, never a picture. TTT2_SHADER_RECORD=0: the game neither
 // adds to it nor uses it.
+//
+// With the traced light (ray_light.cpp) it holds more: the title's shaders in
+// the light's form ('L'), known by what makes them from the title's; and what
+// each stage and each fighter needed, shaders ('K') and pipelines ('Q'), the
+// title's own forms too. While the title loads a fight, all that its stage
+// and its fighters needed before is made ("ahead", below).
 
 constexpr char kRecordMagic[8] = {'T', 'T', 'T', '2', 'S', 'R', 'E', 'C'};
 constexpr uint32_t kRecordVersion = 1;
@@ -490,6 +509,10 @@ struct RecordedShader {
     ShaderEnvironment env;
 };
 
+// The pixel shader of a draw that rasterises nothing (the fighters' skinning): none of the title's, by this key.
+constexpr uint64_t kNoPixels = 0x6E6F706978656C73;
+constexpr const char* kNoPixelsText = "#version 460\nvoid main() {}\n";
+
 // A pipeline: its shaders by their keys, and PipelineKey's state.
 struct RecordedPipeline {
     uint64_t vs = 0, ps = 0;
@@ -499,6 +522,39 @@ struct RecordedPipeline {
     uint32_t write_mask = 0, polygon_mode = 0, topology_class = 0, depth_clamp = 0;
 };
 static_assert(sizeof(RecordedPipeline) == 104); // (no padding: its bytes name it)
+static_assert(sizeof(RecordedPipeline) == 16 + sizeof(Pipeline::state));
+
+// A shader of the title's in the traced light's form. (Of a version whose
+// LightDraw differs: its key is not what these make, and it is left out.)
+struct RecordedForm {
+    RecordedShader shader;
+    LightDraw light;
+};
+static_assert(std::is_trivially_copyable_v<LightDraw>);
+
+uint64_t title_key_of(uint64_t program, uint64_t fetch, const ShaderEnvironment& env) {
+    const uint64_t keys[3] = {program, fetch, environment_key(env)};
+    return fnv(keys, sizeof(keys));
+}
+// (With rays in the shadow map's place, or the traced light in the title's: its own.)
+uint64_t form_key(uint64_t title_key, bool rays, const LightDraw* light) {
+    if (light == nullptr) return rays ? title_key ^ 0x7A75000000000000ull : title_key;
+    const uint64_t lit[2] = {title_key, light->key() ^ 0x7A7500000000A117ull};
+    return fnv(lit, sizeof(lit));
+}
+
+// The shader's key without what other draws left in the registers (latte::plain_environment). `textures`: its program's.
+uint64_t plain_key(uint64_t program, uint64_t fetch, const ShaderEnvironment& env, uint32_t textures, const LightDraw* light) {
+    return form_key(title_key_of(program, fetch, plain_environment(env, textures)), false, light);
+}
+
+// Whose list: a stage's by its first file, a fighter's (and outfit's) by the title's record of it.
+uint64_t stage_list(uint32_t first_entry) { return uint64_t{1} << 32 | first_entry; } // (0: what every match has)
+uint64_t fighter_list(uint32_t fighter) { return uint64_t{2} << 32 | fighter; }
+struct UsedList {
+    std::vector<uint64_t> shaders;
+    std::vector<RecordedPipeline> pipelines;
+};
 
 struct RecordHeader {
     char magic[8];
@@ -509,6 +565,8 @@ struct ShaderRecord {
     std::unordered_map<uint64_t, std::vector<uint32_t>> programs;
     std::unordered_map<uint64_t, RecordedShader> shaders;
     std::vector<RecordedPipeline> pipelines;
+    std::unordered_map<uint64_t, RecordedForm> forms;
+    std::unordered_map<uint64_t, UsedList> lists;
 };
 
 bool shader_record_off() {
@@ -544,11 +602,14 @@ RecordHeader record_header() {
     return h;
 }
 
-// Entries: a type ('W' a program's words, 'S' a shader, 'P' a pipeline), three
+// Entries: a type ('W' a program's words, 'S' a shader, 'P' a pipeline; 'L'
+// a shader in the light's form, 'K' and 'Q' a list's shader and pipeline:
+// older versions pass over them), three
 // zero bytes, the payload's length, the payload. A record of another layout
 // is not read (the game starts it again); a last entry cut short (the game
-// ended in its write) ends the reading.
-ShaderRecord read_record(bool& usable) {
+// ended in its write, or the disk was full) ends the reading: `cut_at`, when
+// asked for, is where it starts then, else 0.
+ShaderRecord read_record(bool& usable, uint64_t* cut_at = nullptr) {
     ShaderRecord r;
     usable = false;
     const std::filesystem::path path = record_path();
@@ -559,7 +620,8 @@ ShaderRecord read_record(bool& usable) {
     const RecordHeader want = record_header();
     if (data.size() < sizeof want || std::memcmp(data.data(), &want, sizeof want) != 0) return r;
     usable = true;
-    for (size_t at = sizeof want; at + 8 <= data.size();) {
+    size_t at = sizeof want;
+    while (at + 8 <= data.size()) {
         uint32_t length;
         std::memcpy(&length, data.data() + at + 4, 4);
         if (length > data.size() - at - 8) break;
@@ -581,28 +643,67 @@ ShaderRecord read_record(bool& usable) {
             RecordedPipeline q;
             std::memcpy(&q, p, sizeof q);
             r.pipelines.push_back(q);
+        } else if (type == 'L' && length == 8 + sizeof(RecordedForm)) {
+            uint64_t key;
+            std::memcpy(&key, p, 8);
+            RecordedForm f;
+            std::memcpy(static_cast<void*>(&f), p + 8, sizeof f);
+            if (form_key(title_key_of(f.shader.program, f.shader.fetch, f.shader.env), false, &f.light) == key) r.forms[key] = f;
+        } else if (type == 'K' && length == 16) {
+            uint64_t n[2];
+            std::memcpy(n, p, 16);
+            r.lists[n[0]].shaders.push_back(n[1]);
+        } else if (type == 'Q' && length == 8 + sizeof(RecordedPipeline)) {
+            uint64_t list;
+            std::memcpy(&list, p, 8);
+            RecordedPipeline q;
+            std::memcpy(&q, p + 8, sizeof q);
+            r.lists[list].pipelines.push_back(q);
         }
         at += 8 + length;
     }
+    if (cut_at != nullptr) *cut_at = at != data.size() ? at : 0;
     return r;
 }
 
 // The gpu thread's side: what the record holds already (filled at the
 // renderer's start, open_shader_record) and the file it is appended to
-// (opened at the first new entry: started again unless `append`).
+// (cache_writer()'s thread alone, opened at the first new entry: started
+// again unless `append`).
 struct RecordWriter {
-    std::unordered_set<uint64_t> programs, shaders, pipelines;
-    bool append = false, failed = false;
+    std::unordered_set<uint64_t> programs, shaders, pipelines, listed; // (listed: a list and what is in it, by their hash)
+    std::shared_ptr<ShaderRecord> kept; // with the traced light: all of it, as it grows
+    bool append = false;
+    uint64_t cut_at = 0; // the file ends in a cut entry: taken off first (nothing behind it would be read)
+    std::atomic<bool> failed{false};
     std::FILE* file = nullptr;
 
     void put(char type, const void* a, size_t na, const void* b = nullptr, size_t nb = 0) {
         if (failed || shader_record_off()) return;
+        std::vector<char> entry(8 + na + nb, 0);
+        entry[0] = type;
+        const uint32_t length = static_cast<uint32_t>(na + nb);
+        std::memcpy(entry.data() + 4, &length, 4);
+        std::memcpy(entry.data() + 8, a, na);
+        if (nb != 0) std::memcpy(entry.data() + 8 + na, b, nb);
+        cache_writer().submit([this, entry = std::move(entry)] { append_entry(entry); });
+    }
+
+    void append_entry(const std::vector<char>& entry) {
+        if (failed) return;
         if (file == nullptr) {
             const std::filesystem::path path = record_path();
             std::error_code ec;
             if (path.empty() || (std::filesystem::create_directories(path.parent_path(), ec), ec)) {
                 failed = true;
                 return;
+            }
+            if (append && cut_at != 0) {
+                std::filesystem::resize_file(path, cut_at, ec);
+                if (ec) {
+                    failed = true;
+                    return;
+                }
             }
             file = std::fopen(path.string().c_str(), append ? "ab" : "wb");
             if (file == nullptr) {
@@ -614,20 +715,14 @@ struct RecordWriter {
                 std::fwrite(&h, sizeof h, 1, file);
             }
         }
-        std::vector<char> entry(8 + na + nb, 0);
-        entry[0] = type;
-        const uint32_t length = static_cast<uint32_t>(na + nb);
-        std::memcpy(entry.data() + 4, &length, 4);
-        std::memcpy(entry.data() + 8, a, na);
-        if (nb != 0) std::memcpy(entry.data() + 8 + na, b, nb);
         // (One write of a whole entry, at once: the game ends without notice.)
-        std::fwrite(entry.data(), 1, entry.size(), file);
-        std::fflush(file);
+        const bool whole = std::fwrite(entry.data(), 1, entry.size(), file) == entry.size();
+        if (std::fflush(file) != 0 || !whole) failed = true; // (a full disk: the next start goes on from here)
     }
 };
 
 RecordWriter& record_writer() {
-    static RecordWriter writer;
+    static RecordWriter& writer = *new RecordWriter; // (cache_writer()'s thread may still be at it as the process ends)
     return writer;
 }
 
@@ -636,24 +731,40 @@ RecordWriter& record_writer() {
 std::shared_ptr<ShaderRecord> open_shader_record() {
     if (shader_record_off()) return nullptr;
     bool usable = false;
-    auto record = std::make_shared<ShaderRecord>(read_record(usable));
+    uint64_t cut_at = 0;
+    auto record = std::make_shared<ShaderRecord>(read_record(usable, &cut_at));
     RecordWriter& w = record_writer();
+    w.cut_at = cut_at;
     w.append = usable;
     for (const auto& [hash, words] : record->programs) w.programs.insert(hash);
     for (const auto& [key, shader] : record->shaders) w.shaders.insert(key);
     for (const RecordedPipeline& q : record->pipelines) w.pipelines.insert(fnv(&q, sizeof q));
+    for (const auto& [key, form] : record->forms) w.shaders.insert(key);
+    for (const auto& [list, used] : record->lists) {
+        for (const uint64_t key : used.shaders) w.listed.insert(fnv(&key, 8, list));
+        for (const RecordedPipeline& q : used.pipelines) w.listed.insert(fnv(&q, sizeof q, list));
+    }
     return record;
 }
 
 // A new shader of the gpu thread's (its key: program, fetch shader and
 // environment), with its programs' words from guest memory as translated.
+// (`light`: in that form of the traced light's.)
 void record_shader(uint64_t key, Stage stage, uint32_t address, uint32_t size, uint64_t program_hash,
-                   uint32_t fetch_address, uint32_t fetch_size, uint64_t fetch_hash, const ShaderEnvironment& env) {
+                   uint32_t fetch_address, uint32_t fetch_size, uint64_t fetch_hash, const ShaderEnvironment& env,
+                   const LightDraw* light = nullptr) {
     RecordWriter& w = record_writer();
     if (w.failed || shader_record_off() || w.shaders.count(key) || env.compute_stream_out) return;
     const auto words = [&](uint32_t at, uint32_t bytes, uint64_t hash) {
         if (at == 0 || bytes < 4 || !guest_memory_committed(at, bytes)) return false;
-        if (w.programs.insert(hash).second) w.put('W', &hash, 8, guest_pointer(at), bytes / 4 * 4);
+        if (w.programs.insert(hash).second) {
+            w.put('W', &hash, 8, guest_pointer(at), bytes / 4 * 4);
+            if (w.kept != nullptr) {
+                std::vector<uint32_t>& kept = w.kept->programs[hash];
+                kept.resize(bytes / 4);
+                std::memcpy(kept.data(), guest_pointer(at), kept.size() * 4);
+            }
+        }
         return true;
     };
     if (!words(address, size, program_hash)) return;
@@ -662,12 +773,21 @@ void record_shader(uint64_t key, Stage stage, uint32_t address, uint32_t size, u
     s.fetch = fetch_address != 0 && words(fetch_address, fetch_size, fetch_hash) ? fetch_hash : 0;
     s.stage = static_cast<uint32_t>(stage);
     s.env = env;
-    w.put('S', &key, 8, &s, sizeof s);
     w.shaders.insert(key);
+    if (light != nullptr) {
+        RecordedForm f;
+        std::memset(static_cast<void*>(&f), 0, sizeof f);
+        f.shader = s;
+        f.light = *light;
+        w.put('L', &key, 8, &f, sizeof f);
+        if (w.kept != nullptr) w.kept->forms[key] = f;
+        return;
+    }
+    w.put('S', &key, 8, &s, sizeof s);
+    if (w.kept != nullptr) w.kept->shaders[key] = s;
 }
 
-void record_pipeline(const PipelineKey& k, uint64_t vs_key, uint64_t ps_key) {
-    if (vs_key == 0 || ps_key == 0) return;
+RecordedPipeline recorded_pipeline(const PipelineKey& k, uint64_t vs_key, uint64_t ps_key) {
     RecordedPipeline q;
     q.vs = vs_key;
     q.ps = ps_key;
@@ -681,9 +801,84 @@ void record_pipeline(const PipelineKey& k, uint64_t vs_key, uint64_t ps_key) {
     q.polygon_mode = k.polygon_mode;
     q.topology_class = k.topology_class;
     q.depth_clamp = k.depth_clamp;
+    return q;
+}
+
+PipelineKey pipeline_key(const RecordedPipeline& q, const ShaderModule* vs, const ShaderModule* ps) {
+    PipelineKey k;
+    std::memset(&k, 0, sizeof(k));
+    k.vs = vs;
+    k.ps = ps;
+    for (int c = 0; c < 8; ++c) {
+        k.colors[c] = static_cast<VkFormat>(q.colors[c]);
+        k.blend[c] = q.blend[c];
+    }
+    k.depth = static_cast<VkFormat>(q.depth);
+    k.color_count = q.color_count;
+    k.write_mask = q.write_mask;
+    k.polygon_mode = q.polygon_mode;
+    k.topology_class = q.topology_class;
+    k.depth_clamp = q.depth_clamp;
+    return k;
+}
+
+void record_pipeline(const PipelineKey& k, uint64_t vs_key, uint64_t ps_key) {
+    if (vs_key == 0 || ps_key == 0) return;
+    const RecordedPipeline q = recorded_pipeline(k, vs_key, ps_key);
     RecordWriter& w = record_writer();
     if (w.failed || shader_record_off() || !w.pipelines.insert(fnv(&q, sizeof q)).second) return;
     w.put('P', &q, sizeof q);
+}
+
+// A shader of the title's put into the form asked for: with rays in the
+// shadow map's place, or with the traced light. (On any thread.)
+struct FormMade {
+    bool good = true; // (else there is no such shader)
+    bool rays = false, reads_light = false;
+    LitBy lit = LitBy::kNothing;
+    std::string why; // it keeps the title's light
+};
+FormMade put_in_form(TranslatedShader& info, Stage stage, bool rays, bool share, RayLook look, const LightDraw* light) {
+    FormMade made;
+    made.rays = rays && use_ray_shadows(info.glsl, share, look); // (not of the known form: the shader as it is)
+    if (light == nullptr) return made;
+    if (stage == Stage::kVertex) {
+        made.good = hand_on_light(info.glsl); // (it was looked through before: vertex_light())
+    } else if (light->snow || lit_by(info.glsl) != LitBy::kNothing) {
+        LightDraw how = *light;
+        if (!multiplied_pictures(info.glsl)) how.light_map = -1;
+        made.lit = lit_by(info.glsl, how);
+        if (how.studio && made.lit == LitBy::kStage) made.lit = LitBy::kNothing; // (the fight's first picture, while the light is still the intro's)
+        else if (!use_traced_light(info.glsl, how, made.why)) made.lit = LitBy::kNothing;
+        else made.why.clear();
+        made.reads_light = made.lit != LitBy::kNothing && info.glsl.find("tl_begin();") != std::string::npos;
+    }
+    return made;
+}
+
+// Environments that translate alike share a module, and so pipelines: the
+// key also covers state a shader does not depend on (textures the title left
+// bound to slots it does not sample, other stages' links).
+bool same_shader(const TranslatedShader& o, const TranslatedShader& info) {
+    return o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.shadow_mask == info.shadow_mask &&
+           o.uses_registers == info.uses_registers && o.constant_bank_mask == info.constant_bank_mask &&
+           std::equal(std::begin(o.constant_bank_extent), std::end(o.constant_bank_extent),
+                      std::begin(info.constant_bank_extent)) &&
+           o.buffer_mask == info.buffer_mask &&
+           std::equal(std::begin(o.vb_extent), std::end(o.vb_extent), std::begin(info.vb_extent)) &&
+           o.stream_out_complete == info.stream_out_complete;
+}
+
+// A shader from its recorded programs (null: none), in its environment and form.
+bool translate_recorded(const std::vector<uint32_t>* words, uint64_t hash, const std::vector<uint32_t>* fetch_words,
+                        const ShaderEnvironment& env, const LightDraw* light, Stage stage, TranslatedShader& info, FormMade& form) {
+    std::string error;
+    Program program, fetch;
+    if (words == nullptr || fnv(words->data(), words->size() * 4) != hash || !decode(*words, program, error)) return false;
+    if (fetch_words != nullptr && !decode(*fetch_words, fetch, error)) return false;
+    if (!translate(program, fetch_words != nullptr ? &fetch : nullptr, env, info, error)) return false;
+    form = put_in_form(info, stage, false, false, RayLook::kTitles, light);
+    return form.good;
 }
 
 // SPIR-V for the disk cache from a thread of the record's: another thread
@@ -709,13 +904,8 @@ std::vector<uint32_t> record_spirv(shaderc_compiler* compiler, shaderc_shader_ki
     if (spirv.empty() || cache_directory().empty()) return spirv;
     char name[64];
     std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(glsl_hash));
-    const std::filesystem::path path = cache_directory() / "spirv" / name;
-    const std::string temporary =
-        path.string() + ".record" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp";
-    std::ofstream(temporary, std::ios::binary)
-        .write(reinterpret_cast<const char*>(spirv.data()), static_cast<std::streamsize>(spirv.size() * 4));
-    std::error_code ec;
-    std::filesystem::rename(temporary, path, ec);
+    const std::string ending = ".record" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp";
+    write_file(cache_directory() / "spirv" / name, ending.c_str(), spirv.data(), spirv.size() * 4);
     return spirv;
 }
 
@@ -750,19 +940,24 @@ RecordRun make_recorded_pipelines(const Context& ctx, VkPipelineCache cache, sha
         m.state = 1;
         lock.unlock();
         ShaderModule module;
+        if (key == kNoPixels) {
+            module.glsl_hash = fnv(kNoPixelsText, std::strlen(kNoPixelsText));
+            const std::vector<uint32_t> spirv = record_spirv(compiler, shaderc_fragment_shader, kNoPixelsText, module.glsl_hash);
+            if (!spirv.empty()) module.module = create_module(ctx.device, spirv);
+        }
         const auto it = record.shaders.find(key);
-        const auto decoded = [&](uint64_t hash, Program& program) {
+        const auto lit = it == record.shaders.end() ? record.forms.find(key) : record.forms.end();
+        const auto words = [&](uint64_t hash) {
             const auto w = record.programs.find(hash);
-            std::string error;
-            return w != record.programs.end() && fnv(w->second.data(), w->second.size() * 4) == hash &&
-                   decode(w->second, program, error);
+            return w != record.programs.end() ? &w->second : nullptr;
         };
-        Program program, fetch;
-        if (it != record.shaders.end() && decoded(it->second.program, program) &&
-            (it->second.fetch == 0 || decoded(it->second.fetch, fetch))) {
-            const RecordedShader& s = it->second;
-            std::string error;
-            if (translate(program, s.fetch != 0 ? &fetch : nullptr, s.env, module.info, error)) {
+        if (it != record.shaders.end() || lit != record.forms.end()) {
+            const RecordedShader& s = it != record.shaders.end() ? it->second : lit->second.shader;
+            const std::vector<uint32_t>* const fetch = s.fetch != 0 ? words(s.fetch) : nullptr;
+            FormMade form;
+            if ((s.fetch == 0 || fetch != nullptr) &&
+                translate_recorded(words(s.program), s.program, fetch, s.env, lit != record.forms.end() ? &lit->second.light : nullptr,
+                                   static_cast<Stage>(s.stage), module.info, form)) {
                 module.glsl_hash = fnv(module.info.glsl.data(), module.info.glsl.size());
                 const std::vector<uint32_t> spirv =
                     record_spirv(compiler, static_cast<Stage>(s.stage) == Stage::kPixel ? shaderc_fragment_shader : shaderc_vertex_shader,
@@ -801,20 +996,7 @@ RecordRun make_recorded_pipelines(const Context& ctx, VkPipelineCache cache, sha
             if (vs == nullptr || ps == nullptr) {
                 ++left_out;
             } else {
-                PipelineKey k;
-                std::memset(&k, 0, sizeof(k));
-                k.vs = vs;
-                k.ps = ps;
-                for (int c = 0; c < 8; ++c) {
-                    k.colors[c] = static_cast<VkFormat>(q.colors[c]);
-                    k.blend[c] = q.blend[c];
-                }
-                k.depth = static_cast<VkFormat>(q.depth);
-                k.color_count = q.color_count;
-                k.write_mask = q.write_mask;
-                k.polygon_mode = q.polygon_mode;
-                k.topology_class = q.topology_class;
-                k.depth_clamp = q.depth_clamp;
+                const PipelineKey k = pipeline_key(q, vs, ps);
                 const VkPipelineLayout layout = layout_of(*vs, *ps);
                 VkPipeline pipeline = VK_NULL_HANDLE;
                 VkResult r = VK_PIPELINE_COMPILE_REQUIRED;
@@ -854,9 +1036,19 @@ RecordRun make_recorded_pipelines(const Context& ctx, VkPipelineCache cache, sha
 void Renderer::load_pipeline_cache() { pipeline_cache_ = open_pipeline_cache(ctx_.device); }
 
 void Renderer::save_pipeline_cache() {
-    if (cache_directory().empty() || new_pipelines_.exchange(0) == 0) return;
-    write_pipeline_cache(ctx_.device, pipeline_cache_);
+    // (One at a time: while the disk is slow, what came meanwhile waits for the next.)
+    if (cache_directory().empty() || saving_pipelines_.load() || new_pipelines_.exchange(0) == 0) return;
+    saving_pipelines_.store(true);
+    cache_writer().submit([this] {
+        struct Done {
+            std::atomic<bool>& saving;
+            ~Done() { saving.store(false); }
+        } done{saving_pipelines_};
+        write_pipeline_cache(ctx_.device, pipeline_cache_);
+    });
 }
+
+void Renderer::drain_cache_writes() { cache_writer().drain(); }
 
 // The record as the game starts (what it holds becomes the writer's); on
 // Android with "Prepare shaders before playing" off (nothing made them before
@@ -866,6 +1058,11 @@ void Renderer::save_pipeline_cache() {
 // draw that comes before its pipeline is made makes it itself.
 void Renderer::prepare_recorded_shaders() {
     std::shared_ptr<ShaderRecord> record = open_shader_record();
+    if (light_making_ != nullptr) {
+        if (record != nullptr) record_writer().kept = std::make_shared<ShaderRecord>(*record);
+        // (They work while the title loads, or while everything waits for them.)
+        many_.start(std::clamp(std::thread::hardware_concurrency(), 4u, 13u) - 3, host::step_back);
+    }
 #if defined(__ANDROID__)
     // (TTT2_SHADER_WARMUP=1 or 0 in place of the setting, for tests.)
     const char* warmup = std::getenv("TTT2_SHADER_WARMUP");
@@ -895,9 +1092,369 @@ void Renderer::prepare_recorded_shaders() {
 #endif
 }
 
+// ----------------------------------------------------------------- ahead
+//
+// With the traced light a fight's first picture needs 50 to 100 shaders and
+// pipelines in the light's form, 110 ms each for the driver where its cache
+// has none, and nearly a millisecond of rewriting each where it has. So what
+// the record's lists name for the coming stage and its fighters is made while
+// the title loads them, on threads of their own, and put where the draws look
+// for it at the end of a frame. Nothing here decides what a draw uses: it
+// asks by the same keys as ever, and finds it or makes it.
+
+struct Renderer::Ahead {
+    struct Shader {
+        uint64_t key = 0;
+        RecordedShader of;
+        bool lit = false;
+        LightDraw light;
+        const std::vector<uint32_t>* program = nullptr; // (the record's own: it only grows)
+        const std::vector<uint32_t>* fetch = nullptr;
+        const ShaderModule* module = nullptr; // done: one that was there, or one of `texts`
+    };
+    struct Pipe {
+        RecordedPipeline of;
+        const ShaderModule* vs = nullptr; // where they are known already, else the shader's number
+        const ShaderModule* ps = nullptr;
+        size_t vs_at = 0, ps_at = 0;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    std::vector<Shader> shaders;
+    std::vector<Pipe> pipes;
+    std::unordered_multimap<uint64_t, const ShaderModule*> there; // by text: the renderer's as this began
+    std::unordered_multimap<uint64_t, std::unique_ptr<ShaderModule>> texts; // and the new ones
+    std::unordered_set<uint64_t> pipes_there; // by key: the renderer's as this began, and those begun since (shaders of one text have several keys)
+    std::mutex mutex;
+    std::condition_variable shaders_there;
+    std::atomic<size_t> next_shader{0}, shaders_done{0}, next_pipe{0}, compiled{0};
+    std::atomic<bool> stop{false};
+    bool between = false; // a picture without a scene came since: the next scene is the coming fight's
+    std::vector<JobPool::Ref> jobs;
+    double begun = 0;
+};
+
 void Renderer::stop_recorded_shaders() {
     recorded_shaders_stop_ = true;
     if (recorded_shaders_.joinable()) recorded_shaders_.join();
+    if (ahead_ != nullptr) ahead_->stop = true;
+}
+
+VkPipelineLayout Renderer::ahead_layout(const ShaderModule& vs, const ShaderModule& ps) {
+    const std::pair<uint64_t, uint32_t> key{uint64_t{vs.info.texture_mask} | (uint64_t{ps.info.texture_mask} << 18) |
+                                                (uint64_t{vs.info.uses_registers} << 36) | (uint64_t{ps.info.uses_registers} << 37),
+                                            vs.info.block_mask | (ps.info.block_mask << 16)};
+    std::lock_guard lock(ahead_layouts_mutex_);
+    VkPipelineLayout& layout = ahead_layouts_[key];
+    if (layout == VK_NULL_HANDLE) {
+        layout = create_layout(ctx_, vs.info.texture_mask, ps.info.texture_mask, vs.info.uses_registers, ps.info.uses_registers,
+                               vs.info.block_mask, ps.info.block_mask, ctx_.push_descriptors);
+    }
+    return layout;
+}
+
+// Each frame's end.
+void Renderer::ahead_swap() {
+    const bool unseen_there = unseen_settled();
+    light_wait().making(!unseen_there);
+    if (light_making_ == nullptr) return;
+    const LightWait::Asked asked = light_wait().asked();
+    if (asked.turn != ahead_turn_) {
+        ahead_turn_ = asked.turn;
+        ahead_asked_ = asked.hand != nullptr;
+        noting_ = asked.hand != nullptr ? static_cast<uint32_t>(asked.turn) : 0;
+    }
+    // (The same fight again: its light is there, unless a menu read another stage's files meanwhile, or it failed.)
+    if (std::exchange(ahead_said_, asked.said) != asked.said && asked.hand != nullptr) light_want(*asked.hand);
+    // (Its scene has begun, or another fight is to come: what is made by now is used, no more is made. The scene of the
+    // fight before is not meant: Arcade's next match is decided some pictures before that one ends.)
+    if (ahead_ != nullptr) {
+        if (scene_picture_ != frame_number_) ahead_->between = true;
+        if (ahead_asked_ || (ahead_->between && scene_picture_ == frame_number_)) ahead_->stop = true;
+    }
+    if (ahead_ != nullptr && std::all_of(ahead_->jobs.begin(), ahead_->jobs.end(), JobPool::done)) {
+        ahead_adopt(*ahead_);
+        ahead_.reset();
+    }
+    if (ahead_ == nullptr && std::exchange(ahead_asked_, false)) ahead_begin();
+    // (The test panel's switch does not matter here: it may be turned on in the middle of the fight.)
+    const bool room = asked.hand == nullptr || light_settled();
+    light_wait().answer(asked.turn, room && (asked.hand == nullptr || ahead_ == nullptr), room);
+}
+
+void Renderer::ahead_begin() {
+    const LightWait::Asked asked = light_wait().asked();
+    ShaderRecord* const record = record_writer().kept.get();
+    if (record == nullptr || asked.hand == nullptr || draw_sets_) return;
+    auto a = std::make_shared<Ahead>();
+    a->begun = now_ms();
+    // A fighter's list was learnt on other stages too; of the stage a fighter's shader has only whether it is a bright room.
+    const auto here = [&](uint64_t key) {
+        const auto it = record->forms.find(key);
+        if (it == record->forms.end() || !it->second.light.vertex.skinned || it->second.light.bright == asked.hand->bright_mirrors) return key;
+        RecordedForm form = it->second;
+        form.light.bright = asked.hand->bright_mirrors;
+        const RecordedShader& of = form.shader;
+        const uint64_t other = form_key(title_key_of(of.program, of.fetch, of.env), false, &form.light);
+        record->forms.try_emplace(other, form);
+        return other;
+    };
+    // Skinning, noted with the pixel shader that happened to be bound (versions before without_pixels()): as it is now.
+    no_pixels();
+    const auto alone = [&](RecordedPipeline& q) {
+        if (q.ps == kNoPixels || q.color_count != 0 || q.depth != 0) return;
+        const auto it = record->shaders.find(q.vs);
+        if (it == record->shaders.end() || it->second.env.stream_out_mask == 0) return;
+        RecordedShader s = it->second;
+        s.env = without_pixels(s.env);
+        const uint64_t key = title_key_of(s.program, s.fetch, s.env);
+        if (record->shaders.try_emplace(key, s).second && record_writer().shaders.insert(key).second) record_writer().put('S', &key, 8, &s, sizeof s);
+        q.vs = key;
+        q.ps = kNoPixels;
+        q.write_mask = q.depth_clamp = 0;
+        q.polygon_mode = 2;
+    };
+    constexpr size_t kNone = SIZE_MAX, kKnown = SIZE_MAX - 1;
+    std::unordered_map<uint64_t, size_t> numbers;
+    const auto words = [&](uint64_t hash) {
+        const auto it = record->programs.find(hash);
+        return it != record->programs.end() ? &it->second : nullptr;
+    };
+    // The shader's number; or it is known already (`module`), or there is none.
+    const auto shader = [&](uint64_t key, const ShaderModule*& module) -> size_t {
+        if (const auto it = shaders_.find(key); it != shaders_.end()) {
+            module = it->second.module;
+            return module != nullptr && !module->job && module->module != VK_NULL_HANDLE ? kKnown : kNone;
+        }
+        const auto [number, fresh] = numbers.try_emplace(key, kNone);
+        if (!fresh) return number->second;
+        Ahead::Shader s;
+        s.key = key;
+        if (const auto it = record->shaders.find(key); it != record->shaders.end()) {
+            s.of = it->second;
+        } else if (const auto lit = record->forms.find(key); lit != record->forms.end()) {
+            s.of = lit->second.shader;
+            s.lit = true;
+            s.light = lit->second.light;
+        } else {
+            return kNone;
+        }
+        s.program = words(s.of.program);
+        s.fetch = s.of.fetch != 0 ? words(s.of.fetch) : nullptr;
+        if (s.program == nullptr || (s.of.fetch != 0 && s.fetch == nullptr)) return kNone;
+        a->shaders.push_back(s);
+        return number->second = a->shaders.size() - 1;
+    };
+    std::unordered_set<uint64_t> pipes;
+    const bool intros_too = asked.hand->bright_mirrors; // (the fighters' intros are none: as they were noted there)
+    const auto take = [&](uint64_t list) {
+        const auto it = record->lists.find(list);
+        if (it == record->lists.end()) return;
+        const ShaderModule* module = nullptr;
+        for (const uint64_t key : it->second.shaders) {
+            shader(here(key), module);
+            if (intros_too) shader(key, module);
+        }
+        for (size_t i = 0; i < it->second.pipelines.size() * (intros_too ? 2 : 1); ++i) {
+            const RecordedPipeline& q = it->second.pipelines[i % it->second.pipelines.size()];
+            Ahead::Pipe p;
+            p.of = q;
+            if (i < it->second.pipelines.size()) p.of.vs = here(q.vs), p.of.ps = here(q.ps);
+            alone(p.of);
+            if (!pipes.insert(fnv(&p.of, sizeof p.of)).second) continue;
+            p.vs_at = shader(p.of.vs, p.vs);
+            p.ps_at = shader(p.of.ps, p.ps);
+            if (p.vs_at == kNone || p.ps_at == kNone) continue;
+            if (p.vs_at != kKnown) p.vs = nullptr;
+            if (p.ps_at != kKnown) p.ps = nullptr;
+            a->pipes.push_back(p);
+        }
+    };
+    take(stage_list(0));
+    take(stage_list(asked.hand->first_entry));
+    for (const uint32_t fighter : asked.fighters) {
+        if (fighter != 0) take(fighter_list(fighter));
+    }
+    if (a->shaders.empty() && a->pipes.empty()) return;
+    for (const auto& [code, m] : modules_) {
+        if (!m->job && m->module != VK_NULL_HANDLE) a->there.emplace(m->glsl_hash, m.get());
+    }
+    for (const auto& [key, pipe] : pipelines_) a->pipes_there.insert(key);
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 4u, 13u) - 3; // (as many_ has)
+    for (unsigned i = 0; i < threads; ++i) a->jobs.push_back(many_.submit([this, a] { ahead_work(*a); }));
+    ahead_ = std::move(a);
+}
+
+// One of its threads.
+void Renderer::ahead_work(Ahead& a) {
+    for (size_t i = a.next_shader++; i < a.shaders.size(); i = a.next_shader++) {
+        if (!a.stop) ahead_shader(a, i);
+        if (++a.shaders_done == a.shaders.size()) {
+            std::lock_guard lock(a.mutex);
+            a.shaders_there.notify_all();
+        }
+    }
+    {
+        std::unique_lock lock(a.mutex);
+        a.shaders_there.wait(lock, [&] { return a.shaders_done >= a.shaders.size(); });
+    }
+    for (size_t i = a.next_pipe++; i < a.pipes.size() && !a.stop; i = a.next_pipe++) {
+        Ahead::Pipe& p = a.pipes[i];
+        if (p.vs == nullptr) p.vs = a.shaders[p.vs_at].module;
+        if (p.ps == nullptr) p.ps = a.shaders[p.ps_at].module;
+        if (p.vs == nullptr || p.ps == nullptr || p.vs->module == VK_NULL_HANDLE || p.ps->module == VK_NULL_HANDLE) continue;
+        const PipelineKey k = pipeline_key(p.of, p.vs, p.ps);
+        {
+            std::lock_guard lock(a.mutex);
+            if (!a.pipes_there.insert(fnv(&k, sizeof k)).second) continue;
+        }
+        if (create_pipeline(ctx_.device, pipeline_cache_, k, ahead_layout(*p.vs, *p.ps), 0, &p.pipeline) != VK_SUCCESS) p.pipeline = VK_NULL_HANDLE;
+        else ++new_pipelines_;
+    }
+}
+
+void Renderer::ahead_shader(Ahead& a, size_t i) {
+    Ahead::Shader& s = a.shaders[i];
+    const Stage stage = static_cast<Stage>(s.of.stage);
+    auto module = std::make_unique<ShaderModule>();
+    FormMade form;
+    if (!translate_recorded(s.program, s.of.program, s.fetch, s.of.env, s.lit ? &s.light : nullptr, stage, module->info, form)) return;
+    const uint64_t hash = fnv(module->info.glsl.data(), module->info.glsl.size());
+    for (auto [it, end] = a.there.equal_range(hash); it != end; ++it) {
+        if (same_shader(it->second->info, module->info)) {
+            s.module = it->second;
+            return;
+        }
+    }
+    module->glsl_hash = hash;
+    module->light = form.lit != LitBy::kNothing;
+    module->lit_by = form.lit;
+    module->reads_light = form.reads_light;
+    module->record_key = s.lit ? 0 : s.key;
+    ShaderModule* m = nullptr;
+    {
+        std::lock_guard lock(a.mutex);
+        for (auto [it, end] = a.texts.equal_range(hash); it != end; ++it) {
+            if (same_shader(it->second->info, module->info)) {
+                s.module = it->second.get(); // (another thread is at it: the pipelines come after all of them)
+                return;
+            }
+        }
+        m = a.texts.emplace(hash, std::move(module))->second.get();
+    }
+    s.module = m;
+    const std::vector<uint32_t> known = load_cached_spirv(hash);
+    m->cached = !known.empty();
+    const std::vector<uint32_t> spirv = m->cached ? known : record_spirv(compiler_, stage == Stage::kPixel ? shaderc_fragment_shader : shaderc_vertex_shader, m->info.glsl, hash);
+    if (!m->cached) ++a.compiled;
+    if (!spirv.empty()) m->module = create_module(ctx_.device, spirv);
+}
+
+// All its threads are through: what they made is the renderer's.
+void Renderer::ahead_adopt(Ahead& a) {
+    // (A draw may have brought the same meanwhile: that one stays.)
+    std::unordered_map<const ShaderModule*, const ShaderModule*> instead;
+    std::vector<VkShaderModule> spare;
+    for (auto& [hash, module] : a.texts) {
+        const ShaderModule* const mine = module.get();
+        if (mine->module == VK_NULL_HANDLE) {
+            instead[mine] = nullptr;
+            continue;
+        }
+        uint64_t code = hash;
+        auto it = modules_.find(code);
+        while (it != modules_.end() && !same_shader(it->second->info, mine->info)) it = modules_.find(++code);
+        if (it != modules_.end()) {
+            instead[mine] = it->second.get();
+            spare.push_back(mine->module);
+        } else {
+            modules_.emplace(code, std::move(module));
+        }
+    }
+    const auto now = [&](const ShaderModule* m) {
+        const auto it = instead.find(m);
+        return it != instead.end() ? it->second : m;
+    };
+    size_t shaders = 0, pipes = 0;
+    for (const Ahead::Shader& s : a.shaders) {
+        const ShaderModule* const m = s.module != nullptr ? now(s.module) : nullptr;
+        if (m == nullptr || !shaders_.try_emplace(s.key, KnownShader{m, s.key, 0}).second) continue; // (what failed here is tried again by its draw)
+        ++shaders;
+    }
+    for (Ahead::Pipe& p : a.pipes) {
+        if (p.pipeline == VK_NULL_HANDLE) continue;
+        const ShaderModule* const vs = now(p.vs);
+        const ShaderModule* const ps = now(p.ps);
+        const PipelineKey k = pipeline_key(p.of, vs, ps);
+        std::unique_ptr<Pipeline>& entry = pipelines_[fnv(&k, sizeof k)];
+        if (entry != nullptr) {
+            vkDestroyPipeline(ctx_.device, p.pipeline, nullptr);
+            continue;
+        }
+        entry = std::make_unique<Pipeline>();
+        entry->pipeline = p.pipeline;
+        entry->vs = vs;
+        entry->ps = ps;
+        entry->layout = pipeline_layout(vs->info.texture_mask, ps->info.texture_mask, vs->info.uses_registers, ps->info.uses_registers,
+                                        vs->info.block_mask, ps->info.block_mask);
+        std::memcpy(entry->state, reinterpret_cast<const uint8_t*>(&p.of) + 16, sizeof(entry->state));
+        ++pipes;
+    }
+    for (const VkShaderModule m : spare) vkDestroyShaderModule(ctx_.device, m, nullptr);
+    if (shaders == 0 && pipes == 0) return;
+    std::fprintf(stderr, "ttt2: GPU: traced light: %zu shaders (%zu compiled) and %zu pipelines of the coming fight made in %.0f ms%s\n",
+                 shaders, a.compiled.load(), pipes, now_ms() - a.begun, a.stop ? ", not all" : "");
+}
+
+// What a draw needed is noted for the stage, from its load screen on (the
+// intros and the bars too), a fighter's for the fighters of the match (which
+// of them it is, nobody says here).
+void Renderer::note_use(const ShaderModule* ps, const std::array<KnownShader*, 3>& known, const Pipeline* pipe, bool skinned, bool stream_out) {
+    RecordWriter& w = record_writer();
+    if (w.kept == nullptr) return;
+    const LightWait::Asked asked = light_wait().asked();
+    if (asked.hand == nullptr || asked.turn != ahead_turn_) return;
+    // (And what every match has, whoever fights where: the set the intros stand in, and how fighters are skinned.)
+    std::array<uint64_t, 5> lists{};
+    if (stream_out) lists[4] = stage_list(0);
+    if (stream_out || (skinned && ps->lit_by != LitBy::kPeople)) {
+        for (size_t i = 0; i < asked.fighters.size(); ++i) lists[i] = asked.fighters[i] != 0 ? fighter_list(asked.fighters[i]) : 0;
+    } else {
+        lists[0] = stage_list(light_in_studio() ? 0 : asked.hand->first_entry);
+    }
+    RecordedPipeline q;
+    q.vs = known[0]->key;
+    q.ps = known[1]->key;
+    std::memcpy(reinterpret_cast<uint8_t*>(&q) + 16, pipe->state, sizeof(pipe->state));
+    for (const uint64_t list : lists) {
+        if (list == 0) continue;
+        UsedList& used = w.kept->lists[list];
+        constexpr size_t kMost = 4096; // (far more than a fight needs)
+        for (KnownShader* const s : known) {
+            if (s == nullptr || s->noted == noting_ || used.shaders.size() >= kMost || !w.listed.insert(fnv(&s->key, 8, list)).second) continue;
+            w.put('K', &list, 8, &s->key, 8);
+            used.shaders.push_back(s->key);
+        }
+        if (pipe->noted == noting_ || used.pipelines.size() >= kMost || !w.listed.insert(fnv(&q, sizeof q, list)).second) continue;
+        w.put('Q', &list, 8, &q, sizeof q);
+        used.pipelines.push_back(q);
+    }
+    for (KnownShader* const s : known) {
+        if (s != nullptr) s->noted = noting_;
+    }
+    pipe->noted = noting_;
+}
+
+// ... what no list named: see `together_`.
+bool Renderer::finish_together() {
+    const bool left = std::exchange(together_left_, false);
+    if (left) {
+        const double start = now_ms();
+        for (const JobPool::Ref& job : together_jobs_) JobPool::finish(job);
+        std::fprintf(stderr, "ttt2: GPU: traced light: the pipelines %zu draws of a picture lacked, made together in %.0f ms: it is not shown\n", together_jobs_.size(), now_ms() - start);
+    }
+    together_jobs_.clear();
+    held_pictures_ = left ? held_pictures_ + 1 : 0;
+    return left;
 }
 
 // ---------------------------------------------------------------- shaders
@@ -928,14 +1485,15 @@ const Program* Renderer::program(uint32_t address, uint32_t size, uint64_t& hash
 }
 
 const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t size, uint32_t fetch_address,
-                                     uint32_t fetch_size, const ShaderEnvironment& env) {
+                                     uint32_t fetch_size, const ShaderEnvironment& env, bool rays,
+                                     const LightDraw* light) {
     uint64_t program_hash = 0, fetch_hash = 0;
     const Program* p = program(address, size, program_hash);
     if (p == nullptr) return nullptr;
     const Program* fetch = nullptr;
     if (stage == Stage::kVertex && fetch_address != 0) fetch = program(fetch_address, fetch_size, fetch_hash);
-    const uint64_t keys[3] = {program_hash, fetch_hash, environment_key(env)};
-    const uint64_t key = fnv(keys, sizeof(keys));
+    const uint64_t title_key = title_key_of(program_hash, fetch_hash, env);
+    const uint64_t key = form_key(title_key, rays, light);
     // (A module still compiling in the background is returned as it is,
     // its job set; one that failed there counts as failed from now on.)
     const auto settled = [](const ShaderModule* m) -> const ShaderModule* {
@@ -943,8 +1501,39 @@ const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t siz
         if (m->job && JobPool::done(m->job)) m->job.reset();
         return m->job || m->module != VK_NULL_HANDLE ? m : nullptr;
     };
-    if (auto it = shaders_.find(key); it != shaders_.end()) return settled(it->second);
-    const ShaderModule*& entry = shaders_[key]; // stays null if the shader fails
+    if (auto it = shaders_.find(key); it != shaders_.end()) {
+        used_shader_ = &it->second;
+        return settled(it->second.module);
+    }
+    KnownShader& known = shaders_[key];
+    known.key = key;
+    used_shader_ = &known;
+    const ShaderModule*& entry = known.module; // stays null if the shader fails
+    const auto recorded = [&] {
+        if (record_writer().kept == nullptr || rays || (stage == Stage::kVertex && env.compute_stream_out)) return;
+        // (Each of the keys: this module's may be there already, but its translation takes time as well.)
+        record_shader(key, stage, address, size, program_hash, stage == Stage::kVertex ? fetch_address : 0, fetch_size, fetch_hash, env, light);
+    };
+    // One that differs only by what other draws left in the registers, as after the unseen draws: it has the same text.
+    if (const auto textures = program_textures_.find(program_hash); !rays && textures != program_textures_.end()) {
+        const auto same = plain_shaders_.find(plain_key(program_hash, fetch_hash, env, textures->second, light));
+        if (same != plain_shaders_.end()) {
+            recorded();
+            static const bool check = std::getenv("TTT2_CHECK_SHADERS") != nullptr;
+            TranslatedShader own;
+            std::string why;
+            // (A pixel shader bound while vertices are written out has a function more, which it does not use.)
+            if (check && !(stage == Stage::kPixel && env.stream_out_mask != 0) && translate(*p, fetch, env, own, why) && put_in_form(own, stage, false, false, RayLook::kTitles, light).good && !same_shader(same->second->info, own)) {
+                const std::string& a = same->second->info.glsl;
+                const size_t at = std::mismatch(a.begin(), a.end(), own.glsl.begin(), own.glsl.end()).first - a.begin();
+                const size_t line = at == 0 ? 0 : a.rfind('\n', at - 1) + 1;
+                std::fprintf(stderr, "ttt2: gpu: %s %016llx is NOT the shader it was taken for: \"%.120s\", \"%.120s\"\n", stage == Stage::kPixel ? "ps" : "vs",
+                             static_cast<unsigned long long>(program_hash), a.substr(line, a.find('\n', line) - line).c_str(),
+                             line < own.glsl.size() ? own.glsl.substr(line, own.glsl.find('\n', line) - line).c_str() : "");
+            }
+            return settled(entry = same->second);
+        }
+    }
     const char* kind = stage == Stage::kPixel ? "ps" : env.compute_stream_out ? "cs" : "vs";
     TranslatedShader info;
     std::string error;
@@ -964,26 +1553,28 @@ const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t siz
                       static_cast<unsigned long long>(key));
         std::ofstream(std::filesystem::path(dir) / name) << info.glsl;
     }
-    // Environments that translate alike share a module, and so pipelines:
-    // the key also covers state a shader does not depend on (textures the
-    // title left bound to slots it does not sample, other stages' links).
+    recorded();
+    const uint64_t plain = rays ? 0 : plain_key(program_hash, fetch_hash, env, program_textures_[program_hash] = info.texture_mask, light);
+    const FormMade form = put_in_form(info, stage, rays, rays && ray_share(), rays ? ray_look() : RayLook::kTitles, light);
+    if (!form.good) return nullptr;
+    if (!form.why.empty()) {
+        std::fprintf(stderr, "ttt2: gpu: ps %016llx keeps the game's light: %s\n", static_cast<unsigned long long>(program_hash), form.why.c_str());
+    }
+    rays = form.rays;
     const uint64_t glsl_hash = fnv(info.glsl.data(), info.glsl.size());
-    const auto same = [&](const TranslatedShader& o) {
-        return o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.shadow_mask == info.shadow_mask &&
-               o.uses_registers == info.uses_registers && o.constant_bank_mask == info.constant_bank_mask &&
-               std::equal(std::begin(o.constant_bank_extent), std::end(o.constant_bank_extent),
-                          std::begin(info.constant_bank_extent)) &&
-               o.buffer_mask == info.buffer_mask &&
-               std::equal(std::begin(o.vb_extent), std::end(o.vb_extent), std::begin(info.vb_extent)) &&
-               o.stream_out_complete == info.stream_out_complete;
-    };
     uint64_t code = glsl_hash;
     for (auto it = modules_.find(code); it != modules_.end(); it = modules_.find(++code)) {
-        if (same(it->second->info)) return settled(entry = it->second.get());
+        if (!same_shader(it->second->info, info)) continue;
+        if (plain != 0) plain_shaders_[plain] = it->second.get();
+        return settled(entry = it->second.get());
     }
     auto module = std::make_unique<ShaderModule>();
     module->info = std::move(info);
     module->glsl_hash = glsl_hash;
+    module->rays = rays;
+    module->light = form.lit != LitBy::kNothing;
+    module->lit_by = form.lit;
+    module->reads_light = form.reads_light;
     ShaderModule* const m = module.get();
     const shaderc_shader_kind kind_of = stage == Stage::kPixel   ? shaderc_fragment_shader
                                         : env.compute_stream_out ? shaderc_compute_shader
@@ -999,12 +1590,12 @@ const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t siz
             ++frame_costs_.loaded;
             frame_costs_.load_ms += now_ms() - start;
         }
-    } else if (async_shaders_ && !compile_inline_) {
+    } else if ((async_shaders_ || together_) && !compile_inline_) {
         // The compiler runs on a worker; the draws wait for it or are left
         // out meanwhile (draw()). The module's text and handle are the
         // job's until the job is done.
         const bool trace = trace_shaders_;
-        m->job = jobs_.submit([this, m, vertex, kind_of, glsl_hash, program_hash, trace] {
+        m->job = late_jobs(light != nullptr).submit([this, m, vertex, kind_of, glsl_hash, program_hash, trace] {
             const double begin = now_ms();
             m->module = compile_module(ctx_.device, compiler_, kind_of, m->info.glsl, glsl_hash, program_hash);
             const double ms = now_ms() - begin;
@@ -1022,12 +1613,13 @@ const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t siz
         }
         if (m->module == VK_NULL_HANDLE) return nullptr;
     }
-    m->record_key = key;
-    if (stage != Stage::kVertex || !env.compute_stream_out) {
-        record_shader(key, stage, address, size, program_hash, stage == Stage::kVertex ? fetch_address : 0, fetch_size,
+    m->record_key = rays || light != nullptr ? 0 : title_key; // (the shaders' record holds the title's alone)
+    if (!rays && light == nullptr && (stage != Stage::kVertex || !env.compute_stream_out)) {
+        record_shader(title_key, stage, address, size, program_hash, stage == Stage::kVertex ? fetch_address : 0, fetch_size,
                       fetch_hash, env);
     }
     entry = m;
+    if (plain != 0) plain_shaders_[plain] = m;
     modules_.emplace(code, std::move(module));
     return entry;
 }
@@ -1049,12 +1641,22 @@ VkPipelineLayout Renderer::pipeline_layout(uint32_t vs_textures, uint32_t ps_tex
     return layouts_[key] = layout;
 }
 
+// Every buffer a draw's constant table can point into must be here: a
+// shader's pointer reads reach any buffer, but a uniform block is bound
+// only from one this finds, and one left out is read as zeros (issue #171:
+// the video ring left out, the fighters' dirt and water went missing).
 bool Renderer::locate_bytes(VkDeviceAddress address, VkDeviceSize size, DeviceBytes& out) const {
-    const VkDeviceSize ring_size = ring_.chunk_size() * UploadRing::kChunks;
-    if (address >= ring_.address() && address - ring_.address() + size <= ring_size) {
-        out = {ring_.buffer(), address - ring_.address(), ring_.mapped() + (address - ring_.address())};
+    const auto in_ring = [&](const UploadRing& ring) {
+        if (ring.mapped() == nullptr || address < ring.address()) return false;
+        const VkDeviceSize offset = address - ring.address();
+        const VkDeviceSize capacity = ring.chunk_size() * UploadRing::kChunks;
+        if (offset > capacity || size > capacity - offset) return false;
+        out = {ring.buffer(), offset, ring.mapped() + offset};
         return true;
-    }
+    };
+    // The upload ring, and the video memory stream-out draws' constants are
+    // copied into on a discrete GPU (video_constants, shadows.cpp).
+    if (in_ring(ring_) || in_ring(video_ring_)) return true;
     for (const FrameRecord& f : frame_records_) {
         if (f.data.buffer != VK_NULL_HANDLE && address >= f.data.address && address - f.data.address + size <= f.data.size) {
             out = {f.data.buffer, address - f.data.address, f.data.mapped + (address - f.data.address)};
@@ -1070,8 +1672,33 @@ bool Renderer::locate_bytes(VkDeviceAddress address, VkDeviceSize size, DeviceBy
     return false;
 }
 
+// The pixel shader of a draw that rasterises nothing. With the one that happens to be bound each such draw would be
+// made again for every pixel shader before it.
+const ShaderModule* Renderer::no_pixels() {
+    KnownShader& known = shaders_[kNoPixels];
+    if (known.module == nullptr) {
+        known.key = kNoPixels;
+        auto module = std::make_unique<ShaderModule>();
+        module->info.glsl = kNoPixelsText;
+        module->glsl_hash = fnv(kNoPixelsText, std::strlen(kNoPixelsText));
+        module->record_key = kNoPixels;
+        const std::vector<uint32_t> spirv = load_cached_spirv(module->glsl_hash);
+        module->cached = !spirv.empty();
+        module->module = module->cached ? create_module(ctx_.device, spirv)
+                                        : compile_module(ctx_.device, compiler_, shaderc_fragment_shader, module->info.glsl, module->glsl_hash, kNoPixels);
+        if (module->module == VK_NULL_HANDLE) fatal("Vulkan: a shader module could not be created");
+        known.module = module.get();
+        modules_.emplace(module->glsl_hash, std::move(module));
+    }
+    used_shader_ = &known;
+    return known.module;
+}
+
+// How the title draws what is solid while it fades (a fighter who comes in, or is too near the camera).
+constexpr uint32_t kFadedBlend = 0x20010504;
+
 const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs, const ShaderModule* ps,
-                                   const VkFormat* colors, uint32_t color_count, VkFormat depth, uint32_t topology_class) {
+                                   const VkFormat* colors, uint32_t color_count, VkFormat depth, uint32_t topology_class, bool faded) {
     PipelineKey k;
     std::memset(&k, 0, sizeof(k));
     k.vs = vs;
@@ -1089,12 +1716,17 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
             k.blend[i] = (regs[reg::CB_BLEND0_CONTROL + (per_mrt ? i * 4 : 0)] & 0x7FFFFFFF) | 0x80000000u;
         }
     }
+    if (faded) k.blend[0] = kFadedBlend | 0x80000000u;
     const uint32_t mode = regs[reg::PA_SU_SC_MODE_CNTL];
     if ((mode >> 3) & 3) k.polygon_mode = (mode >> 5) & 7; // front polygon type: 0 points, 1 lines, 2 fill
     else k.polygon_mode = 2;
     k.topology_class = topology_class;
     const uint32_t clip = regs[reg::PA_CL_CLIP_CNTL];
     k.depth_clamp = ((clip >> 26) & 3) == 3; // ZCLIP_NEAR/FAR_DISABLE
+    if (ps->record_key == kNoPixels) { // (nothing is rasterised: what other draws left there does not make it another)
+        k.write_mask = k.depth_clamp = 0;
+        k.polygon_mode = 2;
+    }
     if ((color_control >> 16 & 0xFF) != 0xCC) report_once("unsupported ROP3", (color_control >> 16) & 0xFF);
 
     uint64_t key = fnv(&k, sizeof(k));
@@ -1111,6 +1743,8 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
     entry->layout = pipeline_layout(vs->info.texture_mask, ps->info.texture_mask, vs->info.uses_registers,
                                     ps->info.uses_registers, vs->info.block_mask, ps->info.block_mask);
     Pipeline* const p = entry.get();
+    const RecordedPipeline state = recorded_pipeline(k, 0, 0);
+    std::memcpy(p->state, reinterpret_cast<const uint8_t*>(&state) + 16, sizeof(p->state));
     if (!draw_sets_) record_pipeline(k, vs->record_key, ps->record_key);
     const double start = trace_shaders_ ? now_ms() : 0;
     if (compile_inline_) {
@@ -1144,13 +1778,13 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
                 return nullptr;
             }
         }
-        if (!(compiled && !ctx_.pipeline_cache_control && vs->cached && ps->cached)) {
+        if (!(compiled && !ctx_.pipeline_cache_control && vs->cached && ps->cached && !together_)) {
             // On a worker, after the shaders' own jobs (the job keeps them:
             // the gpu thread drops a module's as soon as it is done).
             const bool trace = trace_shaders_;
             ++pipeline_jobs_;
             ++frame_late_pipelines_;
-            p->job = jobs_.submit([this, p, k, trace, vs_job = vs->job, ps_job = ps->job] {
+            p->job = late_jobs(ps->light).submit([this, p, k, trace, vs_job = vs->job, ps_job = ps->job] {
                 struct Leave {
                     std::atomic<uint32_t>& count;
                     ~Leave() { --count; }
@@ -1438,8 +2072,8 @@ void Renderer::spill_into_box(latte::abi::DrawConstants& dc, const ShaderModule*
     std::memcpy(out, from.host, bytes);
     float m[4][4];
     std::memcpy(m, out + 8 * 16, sizeof(m));
-    screen_cover::into_box(m, static_cast<float>(scaled(1280, scale_)) / static_cast<float>(picture_w_),
-                           static_cast<float>(scaled(720, scale_)) / static_cast<float>(picture_h_));
+    screen_cover::into_box(m, static_cast<float>(box_w_) / static_cast<float>(picture_w_),
+                           static_cast<float>(box_h_) / static_cast<float>(picture_h_));
     std::memcpy(out + 8 * 16, m, sizeof(m));
     chunks_touched_ |= 1u << ring_.chunk();
     const VkDeviceAddress a = ring_.address() + offset;
@@ -1492,8 +2126,8 @@ uint32_t Renderer::out_of_box(latte::abi::DrawConstants& dc, uint32_t count, uin
     for (uint32_t i = 0; i < 4; ++i) std::memcpy(corners[i], v[i], sizeof(corners[i]));
     const screen_cover::Bounds b = screen_cover::ndc_bounds(corners, m);
     if (!b.valid) return count;
-    const float share = axis == 0 ? static_cast<float>(scaled(1280, scale_)) / static_cast<float>(picture_w_)
-                                  : static_cast<float>(scaled(720, scale_)) / static_cast<float>(picture_h_);
+    const float share = axis == 0 ? static_cast<float>(box_w_) / static_cast<float>(picture_w_)
+                                  : static_cast<float>(box_h_) / static_cast<float>(picture_h_);
     // A vertex's place across in the picture's coordinates, and the place
     // of its own units that lands at `n` there.
     const auto rest = [&](const float* p) { return p[1 - axis] * m[1 - axis][axis] + p[2] * m[2][axis] + p[3] * m[3][axis]; };
@@ -1580,6 +2214,131 @@ uint32_t Renderer::out_of_box(latte::abi::DrawConstants& dc, uint32_t count, uin
     return strip;
 }
 
+// At a frame's end: is everything there that such draws asked for?
+bool Renderer::unseen_settled() {
+    if (unseen_draws_ == 0) return true;
+    std::erase_if(unseen_jobs_, [](const JobPool::Ref& job) { return JobPool::done(job); });
+    if (!unseen_jobs_.empty()) {
+        unseen_there_ = now_ms();
+        return false;
+    }
+    if (unseen_last_ + 30 > frame_number_) return true;
+    if (unseen_new_ != 0) {
+        std::fprintf(stderr, "ttt2: GPU: unseen draws of the coming match: %u, with %u new pipelines: there %.0f ms after the first (%.1f ms on this thread)\n",
+                     unseen_draws_, unseen_new_, unseen_there_ - unseen_since_, unseen_ms_);
+    }
+    unseen_draws_ = unseen_new_ = 0;
+    unseen_ms_ = 0;
+    return true;
+}
+
+// A draw nobody is to see: its shaders and its pipeline are worked out from
+// the registers as draw() does it, and begun on the workers where they are not
+// there; nothing is recorded.
+void Renderer::draw_unseen(const Registers& regs, const Draw& d, bool fight) {
+    if (d.count == 0 || d.use_opaque || (regs[reg::VGT_STRMOUT_EN] & 1) || left_out(regs)) return;
+    const double begun = now_ms();
+    uint32_t topology_class = 2;
+    switch (regs[reg::VGT_PRIMITIVE_TYPE]) {
+    case 0x01: topology_class = 0; break;
+    case 0x02: case 0x03: case 0x12: topology_class = 1; break;
+    default: break;
+    }
+    std::array<const Target*, 8> colors{};
+    uint32_t color_count = 0;
+    const uint32_t target_mask = regs[reg::CB_TARGET_MASK];
+    for (uint32_t t = 0; t < 8; ++t) {
+        const uint32_t info = regs[reg::CB_COLOR0_INFO + t * 4], base = regs[reg::CB_COLOR0_BASE + t * 4];
+        if (((target_mask >> (4 * t)) & 0xF) == 0 || ((info >> 2) & 0x3F) == 0 || base == 0) continue;
+        colors[t] = color_target(base, regs[reg::CB_COLOR0_SIZE + t * 4], info);
+        if (colors[t]) color_count = t + 1;
+    }
+    const Target* depth = nullptr;
+    if ((regs[reg::DB_DEPTH_CONTROL] & 7) != 0 && (regs[reg::DB_DEPTH_INFO] & 7) != 0 && regs[reg::DB_DEPTH_BASE] != 0) {
+        depth = depth_target(regs[reg::DB_DEPTH_BASE], regs[reg::DB_DEPTH_SIZE], regs[reg::DB_DEPTH_INFO]);
+    }
+    if ((color_count == 0 && depth == nullptr) || ((regs[reg::PA_CL_CLIP_CNTL] >> 22) & 1)) return;
+    // (On the light's own workers, which are many, for the title's shaders too: the load screen waits for them.)
+    const bool inline_before = std::exchange(compile_inline_, false), together_before = std::exchange(together_, light_making_ != nullptr);
+    ShaderEnvironment vs_env, ps_env;
+    build_environment(regs.value, Stage::kVertex, vs_env);
+    build_environment(regs.value, Stage::kPixel, ps_env);
+    vs_env.clear_all_registers = ps_env.clear_all_registers = ctx_.swiftshader;
+    const auto vertex_shader = [&](const LightDraw* light) {
+        return shader(Stage::kVertex, regs[reg::SQ_PGM_START_VS] << 8, regs[reg::SQ_PGM_START_VS + 4] << 3, regs[reg::SQ_PGM_START_FS] << 8,
+                      regs[reg::SQ_PGM_START_FS + 4] << 3, vs_env, false, light);
+    };
+    VkFormat formats[8]{};
+    for (uint32_t i = 0; i < color_count; ++i) formats[i] = colors[i] ? colors[i]->image.format : VK_FORMAT_UNDEFINED;
+    const ShaderModule* const plain = vertex_shader(nullptr);
+    if (plain != nullptr && looks::active()) {
+        uint32_t look;
+        ps_env.fighter_look = fighter_look(regs, plain, UINT32_MAX, look);
+    }
+    const size_t before = pipelines_.size();
+    // Whether a part of a fighter is one to see through (ray_see_through) is known once it was drawn. This is that time:
+    // so it has the right form in the first picture already.
+    const bool part = plain != nullptr && light_making_ != nullptr && rays_ != nullptr && d.source == Draw::kIndexBuffer && colors[0] != nullptr && depth != nullptr && colors[0]->height == 720 &&
+                      vertex_light(plain->info.glsl).skinned;
+    const bool blends = (regs[reg::CB_COLOR_CONTROL] >> 8) & 1;
+    if (part && !blends) ray_drawn(d, false);
+    // (A stage with two places, whole and broken: a part may have another form in each.)
+    for (const bool broken : {false, true}) {
+        LightDraw light;
+        bool skip = false;
+        const bool lit = plain != nullptr && light_wanted_then(regs, d, plain, colors[0], depth, fight, broken, light, skip);
+        if (skip || (broken && !lit)) continue;
+        if (part && blends && lit && !light.glass) {
+            uint64_t hash = 0;
+            TranslatedShader info;
+            std::string error;
+            const Program* const program_ = program(regs[reg::SQ_PGM_START_PS] << 8, regs[reg::SQ_PGM_START_PS + 4] << 3, hash);
+            const auto [pane, fresh] = unseen_panes_.try_emplace(form_key(title_key_of(hash, 0, ps_env), false, &light), false);
+            if (fresh && program_ != nullptr && translate(*program_, nullptr, ps_env, info, error)) {
+                pane->second = put_in_form(info, Stage::kPixel, false, false, RayLook::kTitles, &light).lit == LitBy::kFighter && info.glsl.find("kTlHair = true") == std::string::npos;
+            }
+            if (pane->second) {
+                ray_drawn(d, true);
+                light.glass = ray_see_through(d);
+            }
+        }
+        const ShaderModule* const vs = lit && light.vertex.skinned ? vertex_shader(&light) : plain;
+        const auto ready = [&](const ShaderModule* v, const ShaderEnvironment& env, const LightDraw* how, bool faded) -> const Pipeline* {
+            const ShaderModule* const ps = shader(Stage::kPixel, regs[reg::SQ_PGM_START_PS] << 8, regs[reg::SQ_PGM_START_PS + 4] << 3, 0, 0, env, false, how);
+            if (v == nullptr || ps == nullptr) return nullptr;
+            const Pipeline* const pipe = pipeline(regs, v, ps, formats, color_count, depth ? depth->image.format : VK_FORMAT_UNDEFINED, topology_class, faded);
+            if (pipe != nullptr && pipe->job) unseen_jobs_.push_back(pipe->job), pipe->unseen = true;
+            return pipe;
+        };
+        const Pipeline* const pipe = ready(vs, ps_env, lit ? &light : nullptr, false);
+        // (The test panel's switch: the title's own light may be asked for at any time.)
+        if (lit && !broken && nr_panel::has_rays()) ready(plain, ps_env, nullptr, false);
+        // What is solid fades for a moment: a fighter as the partners change places, whoever and whatever is too near the
+        // camera. It is drawn see-through then, without its alpha test, and a fighter counts as glass after a second of
+        // it (ray_see_through). Nothing in the title's state says so before.
+        if (lit && fight && pipe != nullptr && !light.snow && pipe->ps->lit_by != LitBy::kNothing && unseen_fades_.insert(pipe).second) {
+            const bool fighter = part && pipe->ps->lit_by == LitBy::kFighter;
+            ShaderEnvironment env = ps_env;
+            LightDraw how = light;
+            if (!blends) {
+                env.alpha_func = 7;
+                how.wide = how.tile = false;
+                how.laid = how.stands; // (as light_wanted() has it)
+            }
+            for (const bool glass : {false, true}) {
+                how.glass = glass;
+                if (blends ? fighter && glass != light.glass : fighter || !glass) ready(vs, env, &how, !blends);
+            }
+        }
+    }
+    if (unseen_draws_++ == 0) unseen_since_ = unseen_there_ = begun;
+    unseen_last_ = frame_number_;
+    unseen_new_ += static_cast<uint32_t>(pipelines_.size() - before);
+    compile_inline_ = inline_before;
+    together_ = together_before;
+    unseen_ms_ += now_ms() - begun;
+}
+
 void Renderer::draw(const Registers& regs, const Draw& d) {
     if (!replaying_) ++draws_;
     const auto r = [&](uint32_t address) { return regs[address]; };
@@ -1640,6 +2399,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if ((depth_control & 7) != 0 && (r(reg::DB_DEPTH_INFO) & 7) != 0 && r(reg::DB_DEPTH_BASE) != 0) {
         depth = depth_target(r(reg::DB_DEPTH_BASE), r(reg::DB_DEPTH_SIZE), r(reg::DB_DEPTH_INFO));
     }
+    // With the TV image larger than the rest: the depth buffer its 2D layer
+    // is drawn with goes to the output scale too (not the scene's).
+    if (split_ && colors[0] != nullptr && depth != nullptr && depth->scale != colors[0]->scale &&
+        output_target(colors[0]->address, false) && depth->address != scene_depth_address_) {
+        promote_to_output(*depth, "the TV image's depth buffer");
+    }
     const bool rasterizer_discard = (r(reg::PA_CL_CLIP_CNTL) >> 22) & 1;
     const bool stream_out = r(reg::VGT_STRMOUT_EN) & 1;
     if (color_count == 0 && depth == nullptr && !stream_out) {
@@ -1673,6 +2438,15 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     // of the same draw, from the same data, compared.)
     const bool so_check = so_writes_now && replaying_ && !so_compute && (bench_.flags & Bench::kSoCheck);
 
+    // Ray traced shadows (ray_shadows.cpp): the title's draws into its shadow
+    // map, noted below; and that map drawn into the picture its scene reads,
+    // where all of them are there.
+    if (ray_on() && !stream_out && !rasterizer_discard) {
+        if (color_count == 0 && ray_map(depth) && ((depth_control >> 2) & 1)) ray_open();
+        else if (ray_converts(regs, d, colors[0], color_count, depth) && ray_convert(colors[0])) return;
+    }
+    if (rays_ != nullptr && ray_opened() && (stream_out || color_count != 0 || !ray_map(depth))) ray_other_draw(stream_out);
+
     // Shaders compiled in the background: whether this draw may be left
     // out while its pipeline (or a shader of it) is made on a worker, to
     // appear once that is there. Only where that delays a part of the
@@ -1704,6 +2478,22 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     // trail) comes in ones and twos.
     bool redrawn = true, may_skip = false, cpu_reads = cpu_read_targets() != 0;
     const bool depth_tested = depth != nullptr && (depth_control & 2);
+    // With an upscaler or neural rendering: a draw of the 3D scene
+    // (upscale.cpp), jittered and noted for the motion vectors and the slot;
+    // also in an extra frame.
+    const bool scene_draw = notes_scene() && upscale_.active && depth_tested && !rasterizer_discard &&
+                            (((depth_control >> 4) & 7) != 7 || (depth_control & 4)) && colors[0] != nullptr &&
+                            colors[0]->height == 720 && depth->height == 720 && colors[0]->address != tv_address_ &&
+                            !output_target(colors[0]->address, false) && !output_target(depth->address, true);
+    // And one into its depth buffer alone (a glowing fighter's surfaces, a
+    // beam's), which the scene's draws are tested against or it against
+    // theirs: moved by the same jitter, or parts of the same surface hide
+    // each other.
+    const bool scene_depth_draw = notes_scene() && upscale_.active && depth_tested && !rasterizer_discard &&
+                                  colors[0] == nullptr && depth->height == 720 && depth->address == scene_depth_address_;
+    // Neural rendering (nr.h): which target is the scene's picture.
+    const bool nr_scene_draw = scene_draw && nr_.on() && !replaying_;
+    if (nr_scene_draw) neural_scene_draw(colors[0]);
     if (async_shaders_ || trace_shaders_) {
         if (!replaying_) {
             const auto drawn = [&](const Target* target) {
@@ -1725,6 +2515,18 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     compile_inline_ = !(async_shaders_ && may_skip && frame_late_pipelines_ < max_frame_late_pipelines_ &&
                         pipeline_jobs_.load() < max_late_pipelines_);
     may_skip = may_skip && async_shaders_;
+    const bool lit_now = light_on() && !stream_out && !rasterizer_discard; // (traced light: ray_light.cpp)
+    // (The traced light's shaders take the driver eight times as long as the title's. Where the scene needs more of them at
+    // once than that, all are made together, and a picture that lacks some is not shown: finish_together().)
+    together_ = compile_inline_ && lit_now && async_shaders_ && light_making_ != nullptr && !bench_.on && held_pictures_ < kMostHeld &&
+                colors[0] != nullptr && depth != nullptr && colors[0]->height == 720 && depth->height == 720 && colors[0]->address != tv_address_ &&
+                may_leave_out({.stream_out = stream_out, .replaying = replaying_, .depth_tested = depth_tested, .redrawn = true, .cpu_reads = cpu_reads});
+    const bool may_be_left = may_skip; // (it may be, of a picture that is shown)
+    const uint32_t late_before = frame_late_pipelines_;
+    if (together_) {
+        compile_inline_ = false;
+        may_skip = true;
+    }
 
     // Shaders. A replay has its frame's registers, so its frame's shaders
     // and pipeline (DrawRecord), but for a stream-out draw (the bench's),
@@ -1733,13 +2535,17 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     DrawRecord* const frame_draw = logging_ && draw_index < frame_records_[current_record_].draws.size()
                                   ? &frame_records_[current_record_].draws[draw_index]
                                   : nullptr;
-    const bool known = replaying_ && frame_draw != nullptr && frame_draw->pipe != nullptr && !stream_out && !draw_fresh_;
+    const bool rays = ray_on() && !lit_now && !rasterizer_discard && ray_wanted(regs); // (its shadow by rays: ray_shadows.cpp)
+    const bool known = replaying_ && frame_draw != nullptr && frame_draw->pipe != nullptr && !stream_out && !draw_fresh_ &&
+                       (rays || !frame_draw->ps->rays) && (lit_now || !frame_draw->ps->light);
     ShaderEnvironment vs_env, ps_env;
     const ShaderModule* vs = nullptr;
     const ShaderModule* ps = nullptr;
     uint32_t look = 0;
     const ShaderModule* so_shader = nullptr; // (so_compute: the compute shader writing the stream-out)
+    bool lit_skinned = false; // (a fighter's, or one of the stage's people, in the light's form: no longer told by its text)
     const ShaderModule* vs_drawn = nullptr;  // (so_compute: the vertex shader of the draw, without stores)
+    std::array<KnownShader*, 3> used{};      // (what is noted of it: the shaders, and the title's vertex shader where the light has its own)
     if (known) {
         vs_env.clip_space_dx = (r(reg::PA_CL_CLIP_CNTL) >> 19) & 1; // (what the draw reads of it below)
         vs = frame_draw->vs;
@@ -1777,7 +2583,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             }
             if ((so_writes_now && so_shader == nullptr) || (!(bare && so_writes_now) && vs_drawn == nullptr)) vs = nullptr;
         } else {
-            vs = vertex_shader(vs_env);
+            vs = vertex_shader(bare ? without_pixels(vs_env) : vs_env);
             if (so_check) {
                 ShaderEnvironment e = vs_env;
                 e.compute_stream_out = true;
@@ -1789,7 +2595,22 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             }
         }
         if (vs != nullptr && (looks::active() || replaying_)) ps_env.fighter_look = fighter_look(regs, vs, draw_index, look);
-        ps = shader(Stage::kPixel, r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, 0, 0, ps_env);
+        LightDraw light_draw;
+        bool skip = false;
+        const bool lit = lit_now && vs != nullptr && light_wanted(regs, d, vs, colors[0], depth, light_draw, skip);
+        if (skip) { // (a painted shadow)
+            light_left_out();
+            return;
+        }
+        used[0] = used_shader_;
+        ps = bare && !so_compute ? no_pixels()
+                                 : shader(Stage::kPixel, r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, 0, 0, ps_env, rays, lit ? &light_draw : nullptr);
+        used[1] = used_shader_;
+        lit_skinned = lit && light_draw.vertex.skinned;
+        if (lit && light_draw.vertex.skinned && !so_compute) { // (a fighter's: the light at its vertices goes with it)
+            vs = shader(Stage::kVertex, r(reg::SQ_PGM_START_VS) << 8, r(reg::SQ_PGM_START_VS + 4) << 3, r(reg::SQ_PGM_START_FS) << 8, r(reg::SQ_PGM_START_FS + 4) << 3, vs_env, false, &light_draw);
+            used[2] = std::exchange(used[0], used_shader_);
+        }
     }
     if (vs == nullptr || ps == nullptr) {
         report_once(vs == nullptr ? "draw skipped: vertex shader failed, at" : "draw skipped: pixel shader failed, at",
@@ -1804,8 +2625,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         VkImageView view;
         VkSampler sampler;
         bool scaled;
+        Scale scale; // (scaled: its image's over the resource's)
     };
     bool samples_target = false; // a texture that a render target's content came from
+    const Texture* picture = nullptr; // the first such of the pixel shader's (the upscaler's slot)
     std::copy(colors.begin(), colors.end(), attached_.begin());
     attached_[8] = depth;
     Bound vs_textures[abi::kTextureSlots]{}, ps_textures[abi::kTextureSlots]{};
@@ -1829,6 +2652,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 continue;
             }
             const Texture* t = texture(words);
+            if (rays_ != nullptr && t != nullptr && !((s->rays || s->light) && slot == kShadowSlot) && ray_missing(*t)) {
+                ray_fill();
+                t = texture(words);
+            }
             if (t == nullptr) {
                 report_once("draw skipped: texture could not be created, format", words[1] >> 26);
                 return false;
@@ -1837,18 +2664,58 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             // scales 0.5 and 0.75.)
             if (t->viewed) {
                 out[slot] = {t->target_view, sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1),
-                             t->viewed->scale.upscaled()};
+                             t->viewed->scale.upscaled(), t->viewed->scale};
             } else {
                 out[slot] = {draw_decoded_ && t->decoded_view ? t->decoded_view : t->view,
-                             sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1), t->scale.upscaled()};
+                             sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1), t->scale.upscaled(),
+                             t->scale};
             }
             samples_target = samples_target || t->source != nullptr || t->viewed != nullptr;
+            if (out == ps_textures && picture == nullptr && (t->source != nullptr || t->viewed != nullptr)) picture = t;
         }
         return true;
     };
+    // Neural rendering at the scene (nr.h): the first draw after the scene's
+    // that reads the scene's picture (not one of the scene's own draws) has
+    // the network run on it first, before its textures are bound: a copy of
+    // it made for this draw is of the network's picture then. (Level 0's
+    // address, as Renderer::texture finds the target holding it.)
+    const auto reads = [&](const ShaderModule* s, uint32_t resource_base, const Target* scene) {
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (!(s->info.texture_mask & (1u << slot))) continue;
+            const uint32_t at = kResourceBase + (resource_base + slot) * resource::kWords * 4;
+            if ((r(at + 24) >> 30) != (resource::kTypeValidTexture >> 30)) continue;
+            uint32_t address = r(at + 8) << 8;
+            if (gx2::is_macro_tiled((r(at) >> 3) & 0xF)) address &= ~0x700u;
+            if (address == scene->address && find_target(address, 0, false) == scene) return true;
+        }
+        return false;
+    };
+    const auto reads_scene = [&](const Target* scene) { return reads(vs, resource::kVsTexture, scene) || reads(ps, resource::kPsTexture, scene); };
+    // (The traced light's beams go into the scene first: the network sees them.)
+    if (const Target* const scene = light_scene_owes(); scene != nullptr && colors[0] != scene && reads_scene(scene)) light_beams(scene);
+    if (nr_at_scene_ && !nr_scene_draw && !replaying_ && !bench_.on && nr_scene_frame_ == frame_number_ &&
+        nr_frame_ != frame_number_ && nr_scene_target_ != nullptr && reads_scene(nr_scene_target_)) {
+        neural_scene(*nr_scene_target_);
+    }
     if (!bind_textures(vs, resource::kVsTexture, sampler::kVs, reg::TD_VS_SAMPLER_BORDER0_RED, vs_textures) ||
         !bind_textures(ps, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures)) {
         ++skipped_draws_;
+        return;
+    }
+    // Neural rendering at the finished picture (nr.h): before the game's
+    // stretch of it into the TV image, or the upscaler in its place.
+    if (nr_.on() && picture != nullptr && !replaying_ && !bench_.on && color_count == 1 && colors[0] != nullptr &&
+        colors[0]->address == tv_address_ && depth == nullptr && !stream_out) {
+        neural_stage(*picture);
+        neural_scenery(*picture);
+    }
+    // The upscaler's slot (upscale.cpp): the game's stretch of its scene
+    // into the TV image (one target, no depth buffer, a render target's
+    // picture sampled), done in its place or drawn as it is.
+    if (upscaler_ && upscale_.active && !bench_.on && picture != nullptr && color_count == 1 && colors[0] != nullptr &&
+        colors[0]->address == tv_address_ && depth == nullptr && !stream_out && !rasterizer_discard &&
+        upscale_slot(regs, d, ps, *colors[0], *picture)) {
         return;
     }
 
@@ -1885,8 +2752,15 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                      depth ? depth->address : 0, depth_control, (r(reg::CB_COLOR_CONTROL) >> 8) & 0xFF,
                      !may_skip ? "waits" : compile_inline_ ? "waits (many in the making)" : "may be left out");
     }
+    if (noting_ != 0 && !replaying_ && !so_compute && !ps->rays && pipe != nullptr && used[0] != nullptr && used[1] != nullptr &&
+        (pipe->noted != noting_ || used[0]->noted != noting_ || used[1]->noted != noting_)) {
+        note_use(ps, used, pipe, lit_skinned || (!stream_out && vertex_light(vs->info.glsl).skinned), stream_out);
+    }
     if (pipe != nullptr && pipe->job) {
         if (may_skip) {
+            if (light_making_ != nullptr) together_jobs_.push_back(pipe->job);
+            // (Not for one that an earlier picture began and was shown without: it goes on without it.)
+            together_left_ = together_left_ || (together_ && !(may_be_left && frame_late_pipelines_ == late_before && !std::exchange(pipe->unseen, false)));
             if (logging_ && draw_index < frame_records_[current_record_].draws.size()) {
                 frame_records_[current_record_].draws[draw_index].skipped = true;
             }
@@ -1947,6 +2821,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         dc.vb[i] = buffer(resource::kVsAttrib + i, -1, 0);
         if (dc.vb[i].size != 0) vb_address[i] = r(kResourceBase + (resource::kVsAttrib + i) * resource::kWords * 4);
     }
+    if (colors[0] != nullptr && blurs_a_jump(regs, *colors[0])) return;
     keep_still(regs, d, dc, vb_address);
     // Stream-out writes guest memory, which a replay must not touch (the
     // draws that read it use what the frame wrote): a replayed draw keeps
@@ -1960,6 +2835,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             const uint32_t size = r(reg::VGT_STRMOUT_BUFFER_SIZE_0 + i * 16) * 4;
             if (base == 0 || size <= offset) continue;
             dc.so[i] = buffer_descriptor(base + offset, size - offset, 0);
+            if (upscale_mv_.on && !replaying_) upscale_motion_skinned(base + offset);
+            if ((light_ != nullptr || light_making_ != nullptr) && rays_ != nullptr && !replaying_ && !indexed) ray_written(base + offset, vs_env.stream_out_stride[i], d.count);
             if (shadows_on_ && (vs_env.stream_out_mask >> i) & 1 && dc.so[i].size != 0) {
                 stream_out_target(i, base, offset, size, vs_env.stream_out_stride[i],
                                   (vs->info.stream_out_complete >> i) & 1, indexed || instances > 1 ? 0 : d.count,
@@ -1987,7 +2864,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                     static_cast<uint32_t>(2 * pass_scale.y));
     }
     // The 2D layer of a picture that is not 16:9 (Lumen's HUD and menus):
-    // drawn into the 16:9 box in the middle of the TV image, at scale_ by
+    // drawn into the 16:9 box in the middle of the TV image, at output_scale_ by
     // both axes, rather than across the whole picture (Renderer::boxed).
     // But for a picture of the scene it shows (a texture copied from or
     // showing a screen-sized target: the pause menu's background, the last
@@ -2026,7 +2903,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         whole = whole || spill;
     }
     if (!shows_picture && !whole && boxed(colors[0], depth)) {
-        pass_scale = {scale_, scale_};
+        pass_scale = {output_scale_, output_scale_};
         pixel_offset[0] = box_x_;
         pixel_offset[1] = box_y_;
     }
@@ -2035,10 +2912,26 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     }
     dc.alpha_ref = std::bit_cast<float>(r(reg::SX_ALPHA_REF));
     dc.point_size = static_cast<float>((r(reg::PA_SU_POINT_SIZE) >> 16) & 0xFFFF) / 8.0f * pass_scale.y;
+    // The textures' scale: one for the draw (the shaders' tex_scale), its
+    // upscaled textures' (screen_scale_ or, with the TV image larger, the
+    // output's for those copied from it).
+    Scale texture_scale = screen_scale_;
+    bool texture_scale_taken = false;
+    for (const Bound* bound : {ps_textures, vs_textures}) {
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (!bound[slot].scaled) continue;
+            if (!texture_scale_taken) texture_scale = bound[slot].scale, texture_scale_taken = true;
+            else if (bound[slot].scale != texture_scale) {
+                report_once("draw samples textures of two scales (render and output): the first's taken, x 1000",
+                            static_cast<uint32_t>(1000 * bound[slot].scale.y));
+                ++mixed_texture_draws_;
+            }
+        }
+    }
     dc.pixel_scale = pass_scale.y;
-    dc.texture_scale = screen_scale_.y;
+    dc.texture_scale = texture_scale.y;
     dc.pixel_scale_x = pass_scale.x;
-    dc.texture_scale_x = screen_scale_.x;
+    dc.texture_scale_x = texture_scale.x;
     dc.pixel_offset_x = static_cast<float>(pixel_offset[0]);
     dc.pixel_offset_y = static_cast<float>(pixel_offset[1]);
     for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
@@ -2061,10 +2954,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (video_constants_on_ && so_writes.video_count != 0) video_constants(regs, vs, dc);
 
     // Vertex buffers that may be read from video memory need the vertex
-    // indices' range (a replayed stream-out draw writes nothing: left alone).
-    bool track = false;
+    // indices' range (a replayed stream-out draw writes nothing: left alone);
+    // so do caches written back by hand (a replay reads what its frame did).
+    const bool by_hand = caches_.on() && !replaying_;
+    bool track = by_hand;
     if (!shadows_.empty() && !(replaying_ && stream_out && rasterizer_discard)) {
-        track = stream_out && !replaying_;
+        track = track || (stream_out && !replaying_);
         for (uint32_t n = 0; n < 16 && !track; ++n) {
             track = vs->info.vb_extent[n] != 0 && dc.vb[n].size != 0 &&
                     touches_shadow(vb_address[n], uint64_t{vb_address[n]} + dc.vb[n].size);
@@ -2236,6 +3131,36 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         redirect_vertex_buffers(vs, dc, vb_address, first_index, last_index, stream_out && !replaying_, guest_reads);
     }
 
+    if (ray_on()) {
+        if (colors[0] == nullptr && !stream_out && !rasterizer_discard && ray_map(depth) && ((depth_control >> 2) & 1)) {
+            ray_caster(regs, d, vs, ps, dc, vb_address, depth, convert == Convert::kNone, topology, restart_enabled, draw_index);
+        }
+        if (rays_ == nullptr) {} // (given up just now: a caster's draw, the title's as before)
+        else if (ps->rays) ray_give(vs, dc);
+        else if (rays && (ps->info.texture_mask >> kShadowSlot) & 1) ray_kept();
+    }
+    if (light_making_ != nullptr && ray_map(depth)) light_scene();
+    if (light_making_ != nullptr && indexed && index_count == 6 && !replaying_ && !stream_out && !rasterizer_discard)
+        light_wall(regs, reinterpret_cast<const uint32_t*>(ring_.mapped() + index_offset), ps, dc, vb_address, colors[0], depth);
+    if (light_ != nullptr && !stream_out && !rasterizer_discard) {
+        light_note(regs, d, vs, dc, vb_address, colors[0], depth);
+        constexpr float still[2] = {0, 0};
+        if (ps->light && !light_give(regs, d, vs, ps, dc, colors[0], depth, pass_scale, scene_draw && upscale_.jitter_on ? upscale_.jitter : still)) {
+            report_once("draw skipped: no traced light for it, pixel shader at", r(reg::SQ_PGM_START_PS) << 8);
+            ++skipped_draws_;
+            return;
+        }
+        if (ps->light) light_fighter(vs, ps, regs, d, dc, ps_textures[0].view);
+        if (ps->light && (ps->lit_by == LitBy::kStage || ps->lit_by == LitBy::kPeople) && rays_ != nullptr && !replaying_) {
+            ray_person(regs, d, vs, dc, vb_address, convert == Convert::kNone, topology, restart_enabled);
+        }
+    }
+
+    if (by_hand) {
+        keep_in_step(vs, ps, dc, vb_address, first_index, last_index, stream_out ? vs_env.stream_out_mask : 0,
+                     vs_env.stream_out_stride);
+    }
+
     // Buffers the shaders may read: an address even where empty (zeros_).
     const auto give_addresses = [&](abi::DrawConstants& constants) {
         abi::Buffer* const tables[] = {constants.vs_cb, constants.ps_cb, constants.vs_buf, constants.ps_buf, constants.vb};
@@ -2250,6 +3175,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     // (After the vertex buffers' redirection: the tile's vertices as drawn.)
     const uint32_t vertex_count = extend != 0 ? out_of_box(dc, d.count, extend) : d.count;
     give_addresses(dc);
+    // The upscaler's motion vectors (upscale_motion.cpp): the scene's draws
+    // (its depth, viewport, camera) and the velocity pass's, noted.
+    upscale_mv_.mark = -1;
+    if (upscale_mv_.on && upscale_.active && colors[0] != nullptr && (scene_draw || colors[0]->format == 0x810)) {
+        upscale_motion_draw(regs, vs, dc, vb_address[1], colors[0], depth, scene_draw, pass_scale, indexed,
+                            index_offset, indexed ? index_count : vertex_count, topology, restart_enabled, draw_index);
+    }
     if (check_draw) give_addresses(reference);
     const VkDeviceSize ubo_align = std::max<VkDeviceSize>(ctx_.properties.limits.minUniformBufferOffsetAlignment, 16);
     VkDeviceSize dc_offset = 0, check_offset = 0;
@@ -2292,8 +3224,21 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             uint8_t* out = upload(extent, ubo_align, b.offset);
             b.buffer = ring_.buffer();
             uint32_t copied = std::min(size, extent);
-            if (copied == 0 || !locate_bytes(address, copied, in)) copied = 0;
-            else std::memcpy(out, in.host, copied);
+            if (copied == 0 || !locate_bytes(address, copied, in)) {
+                // Bytes the shader's pointer reads would have found, read as
+                // zeros: said, not left for a missing effect to give away.
+                if (copied != 0 && lost_blocks_ < 4) {
+                    std::fprintf(stderr,
+                                 "ttt2: GPU: a %s shader's uniform block %u (%u bytes at 0x%llX) is in no buffer "
+                                 "the renderer binds from: read as zeros\n",
+                                 binding_base == abi::kVsBlockBinding ? "vertex" : "pixel", bank, copied,
+                                 static_cast<unsigned long long>(address));
+                }
+                if (copied != 0) ++lost_blocks_;
+                copied = 0;
+            } else {
+                std::memcpy(out, in.host, copied);
+            }
             std::memset(out + copied, 0, extent - copied);
         }
     };
@@ -2353,7 +3298,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     // GPU time (the fight's scene at 640 pixels instead of 1024 on an M1).
     // Not within a pass: that would store and load its targets.
     const bool new_pass = !rendering_ || pass_depth_ != depth || !std::equal(colors.begin(), colors.end(), pass_colors_.begin());
-    if (new_pass && recording_ && !bench_.on && !profiling_ && now_ms() / 1000.0 - recording_time_ >= 0.001) {
+    if (new_pass && recording_ && !bench_.on && !profiling_ && !(rays_ != nullptr && ray_opened()) && now_ms() / 1000.0 - recording_time_ >= 0.001) {
         const uint32_t touched = chunks_touched_; // (with the uploads for this draw, which the next command buffer reads)
         submit(false);
         chunks_touched_ = touched;
@@ -2551,9 +3496,19 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     viewport.width = 2.0f * xscale * pass_scale.x;
     viewport.y = (yoffset - yscale) * pass_scale.y + oy;
     viewport.height = 2.0f * yscale * pass_scale.y;
+    if (light_ != nullptr) viewport.width = light_width(viewport.x, viewport.width, static_cast<float>(pass_width_));
     if (viewport.width <= 0.0f) {
         viewport.x += viewport.width;
         viewport.width = std::max(-viewport.width, 1.0f);
+    }
+    // The scene's draws jittered while an upscaler runs (upscale.cpp): the
+    // picture moved by the jitter, in image pixels.
+    if (scene_draw) {
+        upscale_scene_draw(colors[0], depth);
+    }
+    if ((scene_draw || scene_depth_draw) && upscale_.jitter_on) {
+        viewport.x += upscale_.jitter[0];
+        viewport.y += upscale_.jitter[1];
     }
     if (vs_env.clip_space_dx) {
         viewport.minDepth = zoffset;
@@ -2575,11 +3530,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const auto edge = [&](int32_t e, float scale) { return static_cast<int32_t>(std::ceil(e * scale - 0.5f)); };
     x0 = edge(x0, pass_scale.x) + pixel_offset[0];
     y0 = edge(y0, pass_scale.y) + pixel_offset[1];
+    const float right = static_cast<float>(x1) * pass_scale.x;
     x1 = edge(x1, pass_scale.x) + pixel_offset[0];
+    if (light_ != nullptr && pixel_offset[0] == 0 && x1 + 1 == static_cast<int32_t>(pass_width_) && right > static_cast<float>(x1)) ++x1; // (light_width())
     y1 = edge(y1, pass_scale.y) + pixel_offset[1];
     if (pixel_offset[0] != 0 || pixel_offset[1] != 0) { // (nothing of the 2D layer outside its box)
-        x1 = std::min<int32_t>(x1, pixel_offset[0] + static_cast<int32_t>(scaled(1280, scale_)));
-        y1 = std::min<int32_t>(y1, pixel_offset[1] + static_cast<int32_t>(scaled(720, scale_)));
+        x1 = std::min<int32_t>(x1, pixel_offset[0] + static_cast<int32_t>(box_w_));
+        y1 = std::min<int32_t>(y1, pixel_offset[1] + static_cast<int32_t>(box_h_));
     }
     x1 = std::min<int32_t>(x1, static_cast<int32_t>(pass_width_));
     y1 = std::min<int32_t>(y1, static_cast<int32_t>(pass_height_));
@@ -2622,6 +3579,25 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         state.stencil_op[face] = {(v >> 11) & 7, (v >> 14) & 7, (v >> 17) & 7, (v >> 8) & 7};
         const uint32_t m = face ? ref_bf : ref;
         state.stencil_mask[face] = {m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF};
+    }
+    if (stencil && depth->marked) {
+        // The title's own stencil, without the bit that holds the vectors'
+        // marks: it counts a fighter's surfaces in it and then draws a glow
+        // over the picture wherever the stencil is not 0 (a Tag Assault's
+        // partner), which a mark on the stage would turn white all over.
+        for (auto& mask : state.stencil_mask) {
+            mask[1] &= ~UpscaleMotion::kMark;
+            mask[2] &= ~UpscaleMotion::kMark;
+        }
+    }
+    if (upscale_mv_.mark >= 0 && has_stencil_aspect && !stencil && state.depth_test && state.depth_write) {
+        // A draw of the scene leaves its mark for the upscaler's vectors (upscale_motion.cpp).
+        const_cast<Target*>(depth)->marked = true;
+        state.stencil_test = VK_TRUE;
+        for (int face = 0; face < 2; ++face) {
+            state.stencil_op[face] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS};
+            state.stencil_mask[face] = {static_cast<uint32_t>(upscale_mv_.mark), 0xFF, UpscaleMotion::kMark};
+        }
     }
     const bool all = !dynamic_valid_;
     const auto differs = [&](const auto& a, const auto& b) { return all || std::memcmp(&a, &b, sizeof(a)) != 0; };
@@ -2760,6 +3736,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
 
 } // namespace cafe::gpu::vk
 
+void cafe::gpu::finish_cache_writes() { vk::cache_writer().drain_for(std::chrono::seconds(2)); }
+
 // `ttt2 --precompile`: every pipeline of the shaders' record (translated
 // again, compiled, made) and then of an older pipelines.list made into the
 // disk and pipeline caches, on all processors but one, with no window and
@@ -2774,7 +3752,7 @@ int cafe::gpu::precompile_shaders() {
         return 1;
     }
     bool usable = false;
-    const ShaderRecord record = read_record(usable);
+    ShaderRecord record = read_record(usable);
     const std::vector<std::string> lines = read_pipeline_list();
     if (lines.empty() && record.pipelines.empty()) {
         std::printf("Nothing to prepare yet: the game notes the shaders it uses as it is played here.\n@done\n");
@@ -2801,6 +3779,16 @@ int cafe::gpu::precompile_shaders() {
         ctx.init(extensions);
     }
     const VkPipelineCache cache = open_pipeline_cache(ctx.device);
+    // (With the traced light asked for as the game is, TTT2_RT_LIGHT: its forms, which the lists name.)
+    if (ray_light_asked() && ctx.ray_query) {
+        std::unordered_set<uint64_t> seen;
+        for (const RecordedPipeline& q : record.pipelines) seen.insert(fnv(&q, sizeof q));
+        for (const auto& [list, used] : record.lists) {
+            for (const RecordedPipeline& q : used.pipelines) {
+                if (seen.insert(fnv(&q, sizeof q)).second) record.pipelines.push_back(q);
+            }
+        }
+    }
 
     struct Work {
         PipelineKey key;
@@ -2983,9 +3971,9 @@ void Renderer::trace_shader_frame() {
     }
     longest_frame_ = std::max(longest_frame_, took);
     if (c.any() || took > kLong[0]) {
-        std::fprintf(stderr, "shaders: frame %llu took %.1f ms: translated %u (%.1f ms), loaded %u (%.1f ms), compiled %u (%.1f ms), "
+        std::fprintf(stderr, "shaders: frame %llu took %.1f ms (%.1f waiting for the title): translated %u (%.1f ms), loaded %u (%.1f ms), compiled %u (%.1f ms), "
                              "pipelines %u (%.1f ms), cached pipelines %u (%.1f ms), queued %u, waited for %u (%.1f ms), left out %u draws\n",
-                     static_cast<unsigned long long>(frame_number_), took, c.translated, c.translate_ms, c.loaded, c.load_ms,
+                     static_cast<unsigned long long>(frame_number_), took, frame_idle_seconds_ * 1000, c.translated, c.translate_ms, c.loaded, c.load_ms,
                      c.compiled, c.compile_ms, c.pipelines, c.pipeline_ms, c.hits, c.hit_ms, c.queued, c.waits, c.wait_ms,
                      c.skipped);
     }

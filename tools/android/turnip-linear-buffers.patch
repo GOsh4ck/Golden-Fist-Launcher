@@ -1,0 +1,94 @@
+Turnip on phones whose gralloc handles it cannot read (Snapdragon 8 Elite, issue #178): a linear window buffer is
+taken as linear.
+
+On Android the layout of a swapchain image is gralloc's. Mesa reads it from Qualcomm's private buffer handle, which it
+knows by the word 'gmsm' (src/util/u_gralloc/u_gralloc_fallback.c). The allocator of the Snapdragon 8 Elite's phones
+(snapalloc) has no such word, and its handle differs from one version to the next. Turnip was then told
+DRM_FORMAT_MOD_INVALID and wrote the image tiled and compressed (UBWC) into a buffer of plain rows, which the screen
+showed as thin repeating bands. The buffer's own size tells the two apart. Only buffers Mesa knows nothing about are
+looked at: phones whose handles have the word are as before.
+
+Mesa has no fix yet (26.3.3, main of December 2026); its merge requests 43659 (the size, for sizes in whole pages) and
+44464 (the handles' known versions) are open. Remove this once a release has one.
+
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -42,6 +42,7 @@
+ #include "util/log.h"
+ #include "util/os_file.h"
+ #include "util/u_gralloc/u_gralloc.h"
++#include "util/u_math.h"
+ 
+ #include <hardware/gralloc.h>
+ #include <hardware/hardware.h>
+@@ -137,9 +138,37 @@
+    return 0;
+ }
+ 
++/* ttt2: whether a buffer whose layout gralloc does not say holds plain rows.
++ * It does when it has room for the rows its stride and height make, but not
++ * for the compressed layout (UBWC) Turnip would take it for: that one has the
++ * rows of whole 16-row tiles, in whole pages, and metadata, a byte for each 64
++ * bytes of 4 rows where a pixel has 4 or 8 bytes (else at least a page).
++ */
++static bool
++vk_gralloc_buffer_is_linear(const struct u_gralloc_buffer_basic_info *info,
++                            uint32_t width, uint32_t height,
++                            uint32_t pixel_stride)
++{
++   if (info->num_planes != 1 || info->offsets[0] != 0 ||
++       info->strides[0] <= 0 || pixel_stride == 0 || height == 0)
++      return false;
++
++   const uint64_t stride = info->strides[0];
++   const uint64_t tiles = align64(stride * align64(height, 16), 4096);
++   const uint64_t cpp = stride / pixel_stride;
++   uint64_t metadata = 4096;
++   if (cpp == 4 || cpp == 8)
++      metadata = align64(align64(DIV_ROUND_UP(width, 64 / cpp), 64) *
++                         align64(DIV_ROUND_UP(height, 4), 16), 4096);
++   const off_t size = lseek(info->fds[0], 0, SEEK_END);
++
++   return size > 0 && (uint64_t)size >= stride * height &&
++          (uint64_t)size < tiles + metadata;
++}
++
+ static VkResult
+ vk_gralloc_to_drm_explicit_layout(
+-   struct u_gralloc_buffer_handle *in_hnd,
++   struct u_gralloc_buffer_handle *in_hnd, uint32_t width, uint32_t height,
+    VkImageDrmFormatModifierExplicitCreateInfoEXT *out,
+    VkSubresourceLayout *out_layouts, int max_planes)
+ {
+@@ -172,6 +201,10 @@
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+ 
++   if (info.modifier == DRM_FORMAT_MOD_INVALID &&
++       vk_gralloc_buffer_is_linear(&info, width, height, in_hnd->pixel_stride))
++      info.modifier = DRM_FORMAT_MOD_LINEAR;
++
+    memset(out, 0, sizeof(*out));
+    memset(out_layouts, 0, sizeof(*out_layouts) * max_planes);
+ 
+@@ -317,7 +350,9 @@
+       .pixel_stride = native_buffer->stride,
+    };
+ 
+-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
++   return vk_gralloc_to_drm_explicit_layout(&gr_handle,
++                                            pCreateInfo->extent.width,
++                                            pCreateInfo->extent.height, out,
+                                             out_layouts, max_planes);
+ }
+ 
+@@ -684,7 +719,8 @@
+       .hal_format = description.format,
+    };
+ 
+-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
++   return vk_gralloc_to_drm_explicit_layout(&gr_handle, description.width,
++                                            description.height, out,
+                                             out_layouts, max_planes);
+ }
+ 

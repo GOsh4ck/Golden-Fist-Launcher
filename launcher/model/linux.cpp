@@ -3,6 +3,7 @@
 
 #include "preflight.h"
 #include "self_update.h"
+#include "system.h"
 
 namespace launcher::model {
 
@@ -17,6 +18,8 @@ std::optional<uint64_t> RealUpdateFiles::size(const fs::path& file) {
     if (ec) return std::nullopt;
     return static_cast<uint64_t>(n);
 }
+
+std::optional<uint64_t> RealUpdateFiles::free_space(const fs::path& folder) { return launcher::free_space(folder); }
 
 void RealUpdateFiles::remove(const fs::path& file) {
     std::error_code ec;

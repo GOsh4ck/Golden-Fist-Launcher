@@ -2,9 +2,13 @@
 // exit codes, Cancel, a task's group or job, the launcher's end, files left
 // open, the game started on its own, Windows' quoting), on Linux and on
 // Windows (under Wine when built with MinGW). The programs are this test
-// itself, started as `platform_test child <what> ...`.
+// itself, started as `platform_test child <what> ...`. Also what this PC's
+// processor is said to lack (host/x86_features.h), against the compiler's own
+// check and, on Linux, the kernel's list.
 
+#include "host/x86_features.h"
 #include "subprocess.h"
+#include "system.h"
 
 #ifdef _WIN32
 #include "win32.h"
@@ -26,6 +30,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +39,9 @@
 #include <functional>
 #include <iostream>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -721,6 +728,34 @@ void test_files_and_parent(ProcessHost& host) {
 }
 #endif
 
+#if defined(__x86_64__)
+void test_processor() {
+    const std::vector<std::string> missing = cafe::host::x86::missing_v3(cafe::host::x86::ask());
+    const auto agree = [&](const char* name, bool has) {
+        check(std::count(missing.begin(), missing.end(), name) == (has ? 0 : 1), std::string("processor: ") + name);
+    };
+    __builtin_cpu_init();
+    agree("POPCNT", __builtin_cpu_supports("popcnt"));
+    agree("SSE3", __builtin_cpu_supports("sse3"));
+    agree("SSSE3", __builtin_cpu_supports("ssse3"));
+    agree("SSE4.1", __builtin_cpu_supports("sse4.1"));
+    agree("SSE4.2", __builtin_cpu_supports("sse4.2"));
+    agree("AVX", __builtin_cpu_supports("avx"));
+    agree("AVX2", __builtin_cpu_supports("avx2"));
+    agree("BMI1", __builtin_cpu_supports("bmi"));
+    agree("BMI2", __builtin_cpu_supports("bmi2"));
+    agree("FMA", __builtin_cpu_supports("fma"));
+#ifdef _WIN32
+    check(missing_cpu_features() == missing, "processor: the launcher's answer");
+#else
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    std::stringstream text;
+    text << cpuinfo.rdbuf();
+    check(missing_cpu_features(text.str(), Processor::x86_64) == missing, "processor: as /proc/cpuinfo lists it");
+#endif
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -746,6 +781,9 @@ int main(int argc, char** argv) {
         std::printf("%-22s %.1f s\n", name, seconds_since(t0));
         std::fflush(stdout);
     };
+#if defined(__x86_64__)
+    timed("processor", [] { test_processor(); });
+#endif
     timed("command line", [] { test_command_line(); });
     timed("lines", [&] { test_lines(host); });
     timed("environment", [&] { test_environment(host); });

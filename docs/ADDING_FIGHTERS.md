@@ -46,11 +46,18 @@ copies of both games** and writes character packs on your computer. You need:
   (Steam from Flatpak or Snap is found, but not supported yet);
 - the game installed with the launcher or `ttt2 --install` (the importer
   reads its folder);
-- gamescope, `pactl` (PipeWire or PulseAudio), MinGW
+- with the launcher's AppImage (or its folder, the `.tar.gz`), nothing to
+  install: it brings Python with numpy and Pillow, gamescope, the helpers and
+  the importer's C parts. What stays the system's, and every desktop system
+  has: Xwayland (`/usr/bin/Xwayland`, or on the `PATH`), the graphics card's
+  Vulkan driver and its loader, and PipeWire or PulseAudio with its library
+  `libpulse.so.0`. A gamescope and a `pactl` you have installed are used
+  before the launcher's own;
+- without it (the importer from a terminal, a launcher you built): gamescope,
+  `pactl` or `libpulse.so.0` (PipeWire or PulseAudio), MinGW
   (`x86_64-w64-mingw32-gcc`, to build a small helper the first time) and
-  Python 3 with numpy and Pillow. The launcher brings the helpers and the
-  importer's C parts built, and where Python has no numpy and Pillow
-  (SteamOS, Bazzite) its **Download** gets them from PyPI into
+  Python 3 with numpy and Pillow. Where Python has no numpy and Pillow, the
+  launcher's **Download** gets them from PyPI into
   `~/.local/share/ttt2/python/` (the wheels pinned with their SHA-256 in
   `tools/characters/ttt2char/python_packages.lock.json`; no pip, nothing of
   the system changes): `tools/characters/get_python_packages.py` does the

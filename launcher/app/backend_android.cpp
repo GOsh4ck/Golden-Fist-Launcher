@@ -276,6 +276,7 @@ const AppPlaces& app_places() {
         a.tools = variable("TTT2_ANDROID_TOOLS");
         a.abi = variable("TTT2_ANDROID_ABI");
         a.app_version = variable("TTT2_ANDROID_APP_VERSION");
+        a.app_info = variable("TTT2_ANDROID_APP_INFO");
         std::error_code ec;
         fs::create_directories(a.logs, ec);
         return a;
@@ -347,9 +348,36 @@ std::vector<model::Check> install_checks(const fs::path& game) {
     return checks;
 }
 
+namespace {
+std::string g_checked_for; // the choice of Vulkan driver the last check was started for ("": none was)
+uint64_t g_followed_at = 0; // follow_gpu_check's last look (0: look at once)
+} // namespace
+
 void start_gpu_check() {
+    g_checked_for = vulkan_driver();
     Jni j;
     j.call_void("startGpuCheck", "()V");
+}
+
+GpuCheckNews follow_gpu_check() {
+    static bool first = true;
+    static std::string driver;
+    static double written = 0;
+    const uint64_t now = SDL_GetTicks();
+    if (g_followed_at != 0 && now - g_followed_at < 1000) return GpuCheckNews::kNone;
+    g_followed_at = std::max<uint64_t>(now, 1);
+    const std::string driver_now = vulkan_driver();
+    double written_now = 0;
+    const std::string report = gpu_report(&written_now);
+    const bool other_driver = !first && driver_now != driver, other_report = !first && written_now != written;
+    first = false;
+    driver = driver_now;
+    written = written_now;
+    if (other_driver) g_checked_for.clear();
+    if (g_checked_for != driver && !model::gpu_report_current(report, app_places().app_info, driver)) start_gpu_check();
+    return other_driver                       ? GpuCheckNews::kDriver
+           : other_report && !report.empty() ? GpuCheckNews::kReport
+                                              : GpuCheckNews::kNone;
 }
 
 std::string gpu_report(double* written) {
@@ -519,7 +547,15 @@ namespace {
 // Game jobs following the game now (their thread handles a custom driver's failed start; notice() only when none
 // does), and what one said when it started the game again (notice() shows it).
 std::atomic<int> g_following{0};
-std::string g_fell_back_now;
+struct Told {
+    std::string title, text;
+} g_told_now;
+
+// Whether the game's log says that it could be made no swapchain: it showed nothing. (One made after others were refused
+// is a picture.)
+bool showed_nothing(const std::string& log) {
+    return log.find("ttt2: GPU: no swapchain ") != std::string::npos && log.find("ttt2: GPU: swapchain ") == std::string::npos;
+}
 
 // A custom driver that failed the game (DriverStore's marks: logs/driver-trying left by a :game process that died
 // trying it; logs/driver-taken with no swapchain in the game's log: the game stopped before it showed anything, or
@@ -555,8 +591,7 @@ std::optional<StartFailed> custom_start_failed() {
         const bool left = there(a.game_left());
         const std::string log = read_file(a.game_log(), 64 << 20);
         const bool shown = log.find("ttt2: GPU: swapchain ") != std::string::npos;
-        const bool none = log.find("ttt2: GPU: no swapchain ") != std::string::npos;
-        if (!failed && !shown && none) failed = StartFailed{name_of(id), "it made no swapchain: the game showed nothing", !left};
+        if (!failed && showed_nothing(log)) failed = StartFailed{name_of(id), "it made no swapchain: the game showed nothing", !left};
         else if (!failed && !shown && !left) failed = StartFailed{name_of(id), "the game stopped before it showed anything"};
         fs::remove(taken, ec);
     }
@@ -620,9 +655,11 @@ bool notice(std::string* title, std::string* text, bool* bad, bool task_running)
     if (!g_noticed.first && now - g_noticed.at < 1000) return false;
     g_noticed.at = now;
     // A custom driver that failed the game's start: what the game's job told when the game ended.
-    if (!g_fell_back_now.empty()) {
-        *title = tr("android.driver_fell_back_title", "Custom driver not used");
-        *text = std::exchange(g_fell_back_now, std::string());
+    // (Or that it showed no picture.)
+    if (!g_told_now.text.empty()) {
+        const Told told = std::exchange(g_told_now, Told());
+        *title = told.title;
+        *text = told.text;
         *bad = true;
         return true;
     }
@@ -708,6 +745,10 @@ std::string gpu_summary(const std::string& report) {
     std::string out;
     if (const auto gpu = part(verdict, "the game can run on ", "."))
         out = tr("android.gpu_can_run", "The game can run on {gpu}.", {{"gpu", *gpu}});
+    else if (verdict.ends_with(" lacks memory the processor caches and the GPU can use."))
+        out = tr("android.gpu_no_cached_memory", "The game cannot run on this driver: it has no memory that the "
+                                                 "processor and the GPU can both use at full speed. Without it a "
+                                                 "single picture would take seconds.");
     else if (const auto lacks = part(verdict, "the game cannot run on this driver: it lacks ", "."))
         out = tr("android.gpu_cannot_run", "The game cannot run on this driver: it lacks {missing}.",
                  {{"missing", *lacks}});
@@ -780,6 +821,17 @@ const SettingsLook& settings_look() {
     }
     return g_look;
 }
+
+} // namespace
+
+std::string gpu_refusal() {
+    const std::string& report = settings_look().report;
+    const size_t at = report.rfind("\nVerdict: ");
+    if (report.compare(at == std::string::npos ? 0 : at + 1, 28, "Verdict: the game cannot run") != 0) return {};
+    return gpu_summary(report);
+}
+
+namespace {
 
 // A driver's name for a choice (the blue side has it whole): at most about 24 letters.
 std::string short_name(const std::string& name) {
@@ -935,7 +987,7 @@ void add_settings_rows(model::SettingsView& view) {
 
 std::string settings_action(const std::string& id, int delta) {
     std::string error;
-    g_look.at = 0; // (what it changed, shown at once)
+    g_look.at = g_followed_at = 0; // (what it changed, shown at once)
     if (id == "android:driver") {
         // (Automatic, the phone's own, then the drivers installed: Left/Right step through them, Accept takes the
         // next; a choice's chip steps to it.)
@@ -988,14 +1040,7 @@ std::string settings_action(const std::string& id, int delta) {
 model::Facts start_facts(const Places& places, const fs::path& chosen_game, std::string* banner) {
     const AppPlaces& a = app_places();
     model::Facts f;
-    f.caps = model::Caps::linux_caps();
-    f.caps.uninstall = false;            // (the app's storage: Android's app settings clear it)
-    f.caps.prerequisites_listed = false; // (nothing to install on a phone: the tools are in the app)
-    f.caps.packages_download = false;
-    f.caps.game_outside = false;         // (only the app starts the game)
-    f.caps.file_first = true;            // (no Tekken 7/8 on a phone: a file of fighters made on a PC)
-    f.caps.cancellable = {model::TaskKind::kInstall, model::TaskKind::kUpdate, model::TaskKind::kFileImport};
-    f.caps.platform_name = "Android";
+    f.caps = model::Caps::phone_caps();
     f.launcher_version = TTT2_LAUNCHER_VERSION;
     f.kit = a.kit;
     f.builder = there(a.tools / "libttt2-build.so");
@@ -1010,14 +1055,13 @@ model::Facts start_facts(const Places& places, const fs::path& chosen_game, std:
     // state, and the app's libttt2-fighters.so for the rest. The model asks for "the importer and Python" before it
     // offers fighters: both name it (Python's part is in it).
     if (there(a.tools / "libttt2-fighters.so")) f.importer = f.python = a.tools / "libttt2-fighters.so";
-    f.caps.cancellable.insert({model::TaskKind::kImport, model::TaskKind::kRemove});
     if (banner) {
         *banner = std::string("ttt2-launcher ") + TTT2_LAUNCHER_VERSION + " (Android " + a.abi + ", app " +
                   a.app_version + "): files " + path_utf8(a.files) + ", tools " + path_utf8(a.tools) + ", kit " +
                   (f.this_build.empty() ? "(none)" : f.this_build);
     }
-    // (The GPU check once, for Settings: in its own process, written when it is done.)
-    if (!there(a.gpu_report())) start_gpu_check();
+    // (The GPU check, for Settings: in its own process, written when it is done. Once per version of the app.)
+    follow_gpu_check();
     return f;
 }
 
@@ -1087,6 +1131,13 @@ model::Command AndroidCommands::shaders(const model::Facts&) {
 
 std::optional<model::Command> AndroidCommands::play(const model::Facts&) {
     return model::Command{{"android:play"}, {}, {}, app_places().game_log(), {}, model::Command::Mode::kDetached};
+}
+
+// The app has no game program to ask as a PC's --dlss5-check: its GPU check answers for the driver the game takes, for
+// Ray tracing (Neural Rendering is not on phones). By the same rule: only a game this launcher built knows the setting.
+std::optional<model::Command> AndroidCommands::dlss5_check(const model::Facts& facts) {
+    if (!LinuxCommands::dlss5_check(facts)) return std::nullopt;
+    return model::Command{{"android:gpu-answer"}, {}, {}, {}, {}};
 }
 
 namespace {
@@ -1288,6 +1339,36 @@ std::unique_ptr<model::Job> answer(const Post& post, model::JobEvents events,
     return job;
 }
 
+// The GPU check's answer for the game (model::gpu_report_answer), once the report is this app's and of the driver chosen
+// now (follow_gpu_check has the check run); terminated (the model waited long enough, or the player chose another
+// driver, whose answer it would not be): none.
+std::unique_ptr<model::Job> gpu_answer(const Post& post, model::JobEvents events) {
+    auto job = std::make_unique<Followed>();
+    auto stopped = std::make_shared<std::atomic<bool>>(false);
+    job->stop = [stopped] { stopped->store(true); };
+    std::thread([gone = job->gone, stopped, post, events] {
+        // (In the background the model's clock stands still and stops nothing: over by itself then.)
+        const auto until = std::chrono::steady_clock::now() +
+                           std::chrono::duration<double>(2 * model::LauncherModel::kDlss5CheckSeconds);
+        std::string said;
+        while (!gone->load() && !stopped->load() && std::chrono::steady_clock::now() < until) {
+            const std::string report = gpu_report();
+            if (model::gpu_report_current(report, app_places().app_info, vulkan_driver())) {
+                said = model::gpu_report_answer(report);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        post([gone, stopped, events, said] {
+            if (gone->load()) return;
+            const bool answered = !said.empty() && !stopped->load();
+            if (events.line && answered) events.line(said, false);
+            if (events.exited) events.exited(answered ? 0 : 1);
+        });
+    }).detach();
+    return job;
+}
+
 // A JSON string's text for `s` (a document's name put into an answer in place of /proc/self/fd/N).
 std::string json_inner(const std::string& s) {
     std::string out;
@@ -1311,13 +1392,15 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
     ++g_following; // (at once: the notices wait for the game's end)
     std::thread([gone = job->gone, post, events] {
         auto started = std::chrono::steady_clock::now();
-        bool seen = false, again = false;
-        std::string told;
+        bool seen = false, again = false, restarted = false;
+        Told told;
         const auto tell = [&] {
-            if (!told.empty()) post([told] { g_fell_back_now = told; });
+            if (!told.text.empty()) post([told] { g_told_now = told; });
         };
         while (!gone->load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            // (Often until its process shows: one that ends within a second of its start must be seen, or "Playing"
+            // stands for the whole wait below before the player hears why.)
+            std::this_thread::sleep_for(std::chrono::milliseconds(seen ? 1000 : 100));
             const bool runs = game_running_now();
             seen = seen || runs;
             // (Its process starts within seconds; one that never showed is over too.)
@@ -1325,16 +1408,24 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
             if (!again) {
                 if (const auto failed = custom_start_failed()) {
                     again = true; // (once: Automatic failing too is the game's own end)
-                    told = fell_back_text(*failed);
+                    told = {tr("android.driver_fell_back_title", "Custom driver not used"), fell_back_text(*failed)};
                     if (failed->restart && restart_game(fell_back_toast(failed->name))) {
+                        restarted = true;
                         started = std::chrono::steady_clock::now();
                         seen = false;
                         continue;
                     }
                 }
             }
-            tell();
             const int code = game_end_code(app_places());
+            // No picture on the phone's own driver or Automatic (after a custom driver too: Vulkan driver's row says
+            // that it is set back). HOME says it at length too (the model's stopped_text).
+            if (code != 0 && (!again || restarted) && showed_nothing(read_file(app_places().game_log(), 64 << 20))) {
+                told = {tr("android.no_picture_title", "No picture"),
+                        tr("android.no_picture", "With this Vulkan driver your phone refused every kind of image the game asked "
+                                                 "for. Choose another one in Settings > Launcher > Vulkan driver.")};
+            }
+            tell();
             post([gone, events, code] {
                 if (!gone->load() && events.exited) events.exited(code);
             });
@@ -1389,6 +1480,7 @@ std::unique_ptr<model::Job> AndroidStarter::start(const model::Command& command,
         }
         return follow_shaders(post_, std::move(events));
     }
+    if (what == "android:gpu-answer") return gpu_answer(post_, std::move(events));
     if (what == "android:status") {
         // (launcher.py status: the packs' state, and whether the importer reads the game, the .wua where it is)
         const std::string game = argv.size() > 1 ? argv[1] : std::string();

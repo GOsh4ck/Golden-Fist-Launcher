@@ -22,6 +22,16 @@ void start();
 uint64_t submit(uint32_t buffer, uint32_t words);
 uint64_t last_submitted_timestamp();
 uint64_t retired_timestamp();
+// The submission the gpu thread is carrying out and for how long; 0 when it
+// waits for commands (what is not retired then is the GPU's). Any thread.
+struct AtWork {
+    uint64_t timestamp;
+    double seconds;
+};
+AtWork gpu_thread_at_work();
+// Says so in the log, once each, when a submission has held the gpu thread
+// for ten seconds (the display thread looks at every blank).
+void report_slow_submission();
 // Blocks the calling guest thread until `timestamp` has retired. Returns
 // false if `timeout_ns` passed first.
 bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns);
@@ -31,6 +41,11 @@ bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns);
 // before the next submission executes. Any thread.
 void cpu_wrote(uint32_t address, uint32_t size);
 
+// The CPU is about to read guest memory the GPU wrote (DCInvalidateRange):
+// matters only where the GPU writes past the CPU's caches
+// (vulkan/guest_caches.h). Any thread.
+void cpu_reads(uint32_t address, uint32_t size);
+
 // Render targets the title reads with the CPU, beyond those the backend
 // copies to guest memory by itself (small ones at the title's size, as the
 // stage's exposure): while `bytes` is above 0, colour targets at the
@@ -39,6 +54,9 @@ void cpu_wrote(uint32_t address, uint32_t size);
 // open). Any thread.
 void set_cpu_read_targets(uint32_t bytes);
 uint32_t cpu_read_targets();
+
+// The last token that came with the end of unseen draws (gx2::send_unseen).
+uint32_t unseen_through();
 
 // The Wii U GamePad's own picture (its touch-screen panels in a fight, at
 // the select screens and in CUSTOMIZE's menus) is not drawn: nothing shows
@@ -55,6 +73,38 @@ bool gamepad_view();
 // Set by the renderer, read on any thread.
 void set_picture_aspect(float aspect);
 float picture_aspect();
+
+// GPU work the title's own timing is not to see: its clock samples (GX2Sample
+// BottomGPUCycle, from two of which a frame it takes the GPU's share of the
+// frame and from that its scene's width) stand still for `seconds`, for work
+// recorded before the samples that follow. For neural rendering, whose time
+// does not get shorter with a narrower scene. The command processor's thread.
+void leave_untimed(double seconds);
+
+// An upscaler makes the TV picture (FSR runs, or one of its debugging views
+// stands in): the title then keeps the pass that says how the fighters move
+// (title/fighter_vectors.cpp). Set by the renderer, read on any thread.
+void set_upscaling(bool on);
+bool upscaling();
+
+// The fighters' heads of the frame being drawn, for neural rendering's run of
+// their own (gpu/vulkan/nr_heads.h): the sphere the title tests hits on a
+// head against (title/fighter_heads.cpp), in the world its cameras view.
+// They come with the frame's commands (gx2/hooks.h: send_heads), as the
+// title makes ready the frame, so that they are of the poses it draws. Only
+// sent while the renderer wants them.
+struct FighterHead {
+    float x = 0, y = 0, z = 0;
+    float high = 0, radius = 0; // the sphere's (an upright cylinder's) half height, its radius; 0: no such fighter
+};
+constexpr uint32_t kFighterHeads = 4;
+void want_fighter_heads(bool on); // any thread
+bool fighter_heads_wanted();
+struct FighterHeads {
+    FighterHead head[kFighterHeads];
+    uint64_t count = 0; // how many times they came
+};
+FighterHeads& fighter_heads(); // the command processor's thread
 
 // The clock the command processor samples for GPU timestamps, in CPU timer
 // ticks (so GX2GPUTimeToCPUTime is the identity).

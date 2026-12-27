@@ -95,10 +95,15 @@ struct FakeEnvironment final : Environment {
     int forgot = 0;
     std::vector<std::pair<fs::path, fs::path>> records;
 
+    Fsr4Files fsr4; // (what Get FSR 4 left: Linux)
+    Dlss5Files dlss5; // (what Get Neural Rendering left)
+
     void look(Facts& facts) override {
         facts.install = install;
         facts.game_built = built;
         facts.icon = icon;
+        facts.fsr4 = fsr4;
+        facts.dlss5 = dlss5;
         if (!facts.game_started_here) facts.game_running = running_outside;
     }
     std::optional<fs::path> install_target(const fs::path& chosen, std::string* why) override {
@@ -137,6 +142,8 @@ struct FakeFiles final : UpdateFiles {
         return Downloader{"/usr/bin/curl", true};
     }
     std::optional<uint64_t> size(const fs::path&) override { return file_size; }
+    std::optional<uint64_t> room = 1'000'000'000;
+    std::optional<uint64_t> free_space(const fs::path&) override { return room; }
     std::string sha256(const fs::path&) override { return sum; }
     bool is_appimage(const fs::path&) override { return appimage; }
     std::string make_executable(const fs::path&, const fs::path&) override { return exec_error; }

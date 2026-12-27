@@ -280,7 +280,7 @@ def build(root, folder, digest, tools, run, report, target=PROGRAM_TARGET, clean
     for dll in program.parent.glob('*.dll'):
         shutil.copy2(dll, part / dll.name)
     if final.exists(): shutil.rmtree(final)
-    part.replace(final)
+    setup_game.put(part, final)
     previous = current(folder)
     write_current(folder, {'digest': digest, 'folder': final.name, 'program': program.name})
     # (Older builds go; the one before stays, and any still running cannot be deleted yet: next time.)
@@ -403,7 +403,9 @@ def prepare(root, settings, report, run, tools=None, clean=False, home=None):
         found = current(folder)     # (that start may have built it)
         if found and found['digest'] == digest and not clean:
             return folder / found['folder'] / found['program']
-        tools = tools or players_tools(settings, report, run, root)
+        if not tools:
+            setup_game.validate_processor()     # (the game cannot run here: nothing is downloaded for its launcher)
+            tools = players_tools(settings, report, run, root)
         if tools.path:  # (the compiler's folder first, as build_windows_tools.ps1 has it: its programs, its DLLs)
             run.environment['PATH'] = os.pathsep.join(tools.path + [run.environment.get('PATH', '')])
         return build(root, folder, digest, tools, run, report, clean=clean)

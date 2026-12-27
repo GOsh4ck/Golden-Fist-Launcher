@@ -25,15 +25,29 @@
 //           shader on upload (textures.cpp)
 //   streamout  no vertexPipelineStoresAndAtomics: stream-out written by a
 //           compute pass, the vertex shader made a compute shader (draw.cpp)
+//   noncoherent  no memory that the processor caches and the GPU sees through
+//           those caches (some Adreno GPUs): its caches written back and
+//           dropped by hand (guest_caches.h; on a computer a test of that)
+//   rays    no ray queries: the title's own shadows with TTT2_RT_SHADOWS=1 too
+//   oneline no second compute queue: a room's light traced on the drawing
+//           queue, with pauses (ray_light.cpp)
+//   fullfloat  no half floats, 16-bit integers or 16-bit storage: FSR 3's
+//           shaders in full floats
+//   swapstorage, swapimages, swapmode  a swapchain refused whose images a
+//           shader writes, that has more images than the surface needs, or
+//           that is not FIFO: a plainer one (swapchain_asks.h); noswap: each
 // TTT2_GPU=offscreen renders without a window: no surface, no swapchain,
 // frames "shown" at their time (captures work as usual).
 
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace cafe::gpu::vk {
+
+class GuestCaches;
 
 [[noreturn]] void check_failed(const char* expression, VkResult result, const char* file, int line);
 #define VK_CHECK(expression)                                                                                  \
@@ -62,7 +76,25 @@ struct Context {
     // UINT32_MAX / null if the GPU has none.
     uint32_t present_family = UINT32_MAX;
     VkQueue present_queue = VK_NULL_HANDLE;
+    // With traced light: a second queue of that family, on which a room's
+    // light is traced (room_tracer.h) beside the drawing. Null: none.
+    VkQueue trace_queue = VK_NULL_HANDLE;
     bool storage_without_format = false;
+    // With FSR chosen (Context::init): FSR 3's half floats,
+    // 16-bit integers and storage enabled; subgroup size control enabled;
+    // all of FSR 4's features enabled; the storage image formats, read and
+    // written without naming them, that frame generation needs.
+    bool upscaler_half = false, upscaler_wave64 = false, upscaler_fsr4 = false, upscaler_formats = false;
+    // With TTT2_RT_SHADOWS on (ray_shadows.cpp) and a device that has them:
+    // acceleration structures and ray queries enabled; and whether guest
+    // memory's buffers may be built from.
+    bool ray_query = false, guest_build_input = false;
+    // With traced light: shaders may choose a texture of many by a number that differs from pixel to pixel.
+    bool many_pictures = false;
+    // The usage of a buffer whose vertices a structure may be built from.
+    VkBufferUsageFlags build_input() const {
+        return ray_query ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0;
+    }
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
     bool custom_border_color = false;
@@ -79,6 +111,10 @@ struct Context {
     // memory is still empty (prepare_guest_memory: it may be moved in place).
     bool offscreen = false;
     bool early = false;
+    // The game's own device: with what neural rendering needs, where that is on (nr.h).
+    bool neural = false;
+    // Only `instance`, `physical` and `properties`: the GPU the game would take, no device.
+    bool only_choose = false;
     // The ways around what the driver lacks (see above), after init():
     bool push_descriptors = true;       // false: descriptor sets ("sets")
     bool moved_memory = false;          // placed_memory by mremap ("mremap")
@@ -135,6 +171,10 @@ public:
     // The same without VK_EXT_map_memory_placed (Context::moved_memory): the
     // driver's own mapping moved onto the guest addresses with mremap.
     void move_here(Context& context);
+    // Whether the GPU does not see it through the processor's caches
+    // (guest_caches.h), and what then keeps them in step.
+    bool by_hand() const { return by_hand_; }
+    void keep_in_step(GuestCaches& caches) const;
     // The buffer and offset holding guest bytes [address, address + size), or
     // false if the range is not in an imported region.
     bool locate(uint32_t address, uint32_t size, VkBuffer& buffer, VkDeviceSize& offset) const;
@@ -155,6 +195,9 @@ private:
         VkDeviceSize offset = 0;
     };
     std::vector<Region> regions_;
+    bool by_hand_ = false;
+    void apart(Context& context);
+    void check_by_hand(Context& context);
 };
 
 // What prepare_guest_memory() made, for the renderer; false if it made nothing.
@@ -162,6 +205,13 @@ bool take_prepared(Context& context, GuestMemory& memory);
 
 // TTT2_GPU=offscreen: Vulkan without a window.
 bool offscreen_asked();
+// TTT2_RT_SHADOWS: ray traced shadows asked for (0 or not set: no).
+bool ray_shadows_asked();
+// Traced light (ray_light.cpp): 0 off, 1 low, 2 high: display.ini's ray_tracing, TTT2_RT_LIGHT over it.
+int ray_light_level();
+bool ray_light_asked();
+// Whether a card has all the traced light needs; empty: it has, else what is missing (for the log and the launcher).
+std::string ray_light_lacks(VkPhysicalDevice physical);
 // TTT2_GPU_FORCE names `way` (see above).
 bool forced(const char* way);
 

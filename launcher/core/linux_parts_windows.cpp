@@ -1,8 +1,10 @@
 // Linux's parts, as Windows has them. The model's preflight and the AppImage's update are Linux's: their pieces of
 // launcher/core are in ttt2_launcher_core_linux. Windows never runs them, but the model refers to them: here they
-// say so, and free_space is real, for the in-app browser. (In core, not in the app: every Windows program that links
-// the model links these too, also its tests built with GCC's linker, which keeps what the model's tables name.)
+// say so. Real are missing_cpu_features (asked before Set Up Game and every build) and free_space (the in-app
+// browser's). (In core, not in the app: every Windows program that links the model links these too, also its tests
+// built with GCC's linker, which keeps what the model's tables name.)
 
+#include "host/x86_features.h"
 #include "release.h"
 #include "system.h"
 
@@ -15,7 +17,15 @@
 
 namespace launcher {
 
-std::vector<std::string> missing_cpu_features() { return {}; }
+std::vector<std::string> missing_cpu_features() {
+#if defined(__x86_64__)
+    return cafe::host::x86::missing_v3(cafe::host::x86::ask());
+#else
+    return {};
+#endif
+}
+std::optional<Compiler> kit_compiler(const fs::path&) { return std::nullopt; }
+
 std::optional<Compiler> find_compiler(std::string* why) {
     if (why) *why = "the Windows setup brings its own compiler";
     return std::nullopt;

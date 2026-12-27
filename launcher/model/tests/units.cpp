@@ -12,6 +12,7 @@
 #include "rules.h"
 #include "self_update.h"
 #include "settings.h"
+#include "sha256.h"
 #include "status.h"
 
 #include "host/game_settings.h"
@@ -183,16 +184,59 @@ void display(const fs::path& scratch) {
     // (No file: the game's defaults, no note.)
     CHECK(d.note().empty());
     CHECK(!d.settings().fullscreen);
-    CHECK(d.settings().interpolation);
+    CHECK(d.settings().frame_rate == 60);
     CHECK(d.set("fullscreen", 1));
     CHECK(d.settings().fullscreen);
     CHECK(read(file).find("fullscreen = yes") != std::string::npos);
-    CHECK(d.set("resolution", 2));
+    const int k1080 = static_cast<int>(std::find(std::begin(display::kResolutions), std::end(display::kResolutions),
+                                                 display::Resolution::k1080) -
+                                       std::begin(display::kResolutions));
+    CHECK(d.set("resolution", k1080));
     CHECK(d.settings().resolution == display::Resolution::k1080);
     CHECK(!d.set("volume", 1));
     CHECK(d.performance());
     CHECK(d.settings().resolution == display::Resolution::k720);
-    CHECK(!d.settings().interpolation);
+    CHECK(d.settings().frame_rate == 60);
+    CHECK(d.set("frame-rate", 3) && !d.set("frame-rate", 4) && !d.set("interpolation", 1));
+    CHECK(d.settings().frame_rate == 240);
+    CHECK(read(file).find("frame_rate = 240") != std::string::npos);
+    CHECK(read(file).find("interpolation = yes") != std::string::npos); // (what a version before 0.11.0 reads)
+    CHECK(d.performance() && d.settings().frame_rate == 60);
+    CHECK(read(file).find("interpolation = no") != std::string::npos);
+    CHECK(d.set_sharpness(75) && read(file).find("sharpness = 75") != std::string::npos);
+    // Upscaling: saved by value; a Resolution raised past the target moves the target up in the same save (said once).
+    CHECK(d.set_upscaler(display::Upscaler::kFsr3));
+    CHECK(read(file).find("upscaler = fsr3") != std::string::npos);
+    CHECK(d.set_upscale_to(display::Resolution::k1080));
+    CHECK(read(file).find("upscale_to = 1920x1080") != std::string::npos);
+    CHECK(!d.moved());
+    const auto index_of = [](display::Resolution r) {
+        return static_cast<int>(std::find(std::begin(display::kResolutions), std::end(display::kResolutions), r) -
+                                std::begin(display::kResolutions));
+    };
+    CHECK(d.set("resolution", index_of(display::Resolution::k360)));
+    CHECK(d.settings().upscale_to == display::Resolution::k1080 && !d.moved());
+    CHECK(d.set("resolution", index_of(display::Resolution::k1440)));
+    CHECK(d.settings().upscale_to == display::Resolution::k1440);
+    CHECK(d.moved() && *d.moved() == display::Resolution::k1440);
+    CHECK(read(file).find("upscale_to = 2560x1440") != std::string::npos);
+    CHECK(d.set("fullscreen", 0));
+    CHECK(!d.moved());
+    CHECK(d.set("resolution", index_of(display::Resolution::kAuto)));
+    CHECK(d.settings().upscale_to == display::Resolution::k1440 && !d.moved());
+    CHECK(d.set_upscale_to(display::Resolution::kAuto));
+    CHECK(d.set("resolution", index_of(display::Resolution::k2880)));
+    CHECK(d.settings().upscale_to == display::Resolution::kAuto && !d.moved()); // (Automatic never moves)
+    CHECK_EQ(display_summary(d.settings()),
+             std::string("display.ini: fullscreen no, resolution 5120x2880, frame rate 60, input delay no, "
+                         "shaders in the background no, shaders prepared yes, picture fill, fighters' detail full, "
+                         "deep snow yes, upscaler fsr3, upscale to auto, sharpness 75, extra frames drawn, "
+                         "Neural Rendering off, ray tracing off"));
+    CHECK(d.set("extra-frames", 1) && !d.set("extra-frames", 2));
+    CHECK(d.settings().extra_frames == display::ExtraFrames::kFsr);
+    CHECK(read(file).find("extra_frames = fsr") != std::string::npos);
+    CHECK(d.set("extra-frames", 0));
+    CHECK(d.set_upscaler(display::Upscaler::kOff));
     // What Play reads is the file's, when it is read.
     CHECK(d.settings().precompile_shaders);  // (on by default)
     std::ofstream(file) << "precompile_shaders = no\n";
@@ -589,6 +633,17 @@ void self_update() {
         CHECK(rig.opened.empty());
     }
     {
+        // Too little room beside the AppImage: said before the download, which is not started.
+        UpdateRig rig;
+        rig.files.room = 10;
+        rig.update.start(1);
+        rig.starter.pump();
+        CHECK(!rig.runner.last().ok);
+        CHECK_EQ(rig.runner.last().detail,
+                 std::string("/home/player needs 1 MB of free space for this: make room and try again."));
+        CHECK(rig.files.steps.empty() && rig.opened.empty());
+    }
+    {
         UpdateRig rig;
         rig.says = "Golden Fist Launcher 0.8.5";
         rig.update.start(1);
@@ -677,11 +732,12 @@ void self_update() {
 struct FakeProbe final : Probe {
     bool game = true;
     std::vector<std::string> missing;
-    bool compiler = true;
+    bool compiler = true, own = false;
     uint64_t free = 100'000'000'000, work_system = 1;
     bool exists(const fs::path&) override { return game; }
     std::vector<std::string> missing_cpu_features() override { return missing; }
     std::optional<Compiler> find_compiler(std::string* why) override {
+        if (own) return Compiler{"/kit/toolchain/bin/clang++", "Clang 21.1.8", true};
         if (compiler) return Compiler{"/usr/bin/clang++", "clang++ 21.1.6"};
         if (why) *why = "no C++ compiler was found";
         return std::nullopt;
@@ -697,7 +753,7 @@ void importer_parts() {
     const fs::path kit = "/kit";
     const auto names = [&](std::initializer_list<const char*> there) {
         std::string out;
-        for (const auto& [name, value] : importer_environment(kit, [&](const fs::path& p) {
+        for (const auto& [name, value] : importer_environment(kit, "/usr/bin/python3", [&](const fs::path& p) {
                  return std::any_of(there.begin(), there.end(), [&](const char* file) { return p == kit / file; });
              })) {
             if (name.starts_with("TTT2_")) out += name + "=" + fs::path(value).filename().string() + " ";
@@ -710,6 +766,20 @@ void importer_parts() {
              std::string("TTT2_NATIVE_DECIMATE=decimate.so TTT2_NATIVE_OODLE=oodle.so "));
     CHECK_EQ(names({"native/decimate.so", "native/oodle_helper"}),
              std::string("TTT2_NATIVE_DECIMATE=decimate.so TTT2_NATIVE_OODLE_HELPER=oodle_helper "));
+
+    // An AppImage's tools beside its kit: its gamescope is named, and its Python (no other) gets none of the player's
+    // Python settings.
+    const auto with = [](const fs::path& python, bool tools) {
+        return importer_environment("/usr/lib/ttt2/kit", python, [&](const fs::path& p) {
+            return tools && p == "/usr/lib/ttt2/tools/gamescope";
+        });
+    };
+    auto env = with("/usr/lib/ttt2/python/bin/python3", true);
+    CHECK_EQ(env["TTT2_GAMESCOPE"], std::string("/usr/lib/ttt2/tools/gamescope"));
+    CHECK(env.count("PYTHONPATH") && env.count("PYTHONHOME") && env["PYTHONNOUSERSITE"] == "1");
+    CHECK_EQ(env["PYTHONPATH"] + env["PYTHONHOME"], std::string());
+    env = with("/usr/bin/python3", false);
+    CHECK(!env.count("TTT2_GAMESCOPE") && !env.count("PYTHONPATH") && !env.count("PYTHONNOUSERSITE"));
 }
 
 void preflight() {
@@ -726,6 +796,10 @@ void preflight() {
     CHECK_EQ(checks[0].detail, std::string("TTT2.wua"));
     CHECK_EQ(checks[2].detail, std::string("clang++ 21.1.6 (/usr/bin/clang++)"));
     CHECK(checks[3].detail.ends_with("needed (the game, and building its program)"));
+    probe.own = true;
+    checks = run_checks(game, folder, work, probe, Processor::x86_64);
+    CHECK_EQ(checks[2].detail, std::string("Comes with the launcher (Clang 21.1.8)"));
+    probe.own = false;
 
     probe.game = false;
     probe.missing = {"avx2", "bmi2", "fma"};
@@ -743,9 +817,21 @@ void preflight() {
     CHECK(checks[3].detail.ends_with("needed (the game): make room on that disk, or choose a folder on another"));
     CHECK_EQ(checks[4].title, std::string("Free space for building"));
 
+    CHECK(processor_refusal({}).empty());
+    CHECK_EQ(processor_refusal({"AVX2"}),
+             std::string("Processor: Lacks AVX2: the game program needs an x86-64-v3 processor (Intel Haswell, AMD "
+                         "Excavator or newer). If this PC has one, a virtual machine or a setting hides what it can do."));
+    CHECK(processor_refusal({"AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE"})
+              .starts_with("Processor: Lacks AVX2, BMI1, BMI2, F16C, FMA, LZCNT and more: the game program needs"));
+
     const std::string stopped = stopped_text(139, "one\ntwo\nSegmentation fault\n", "/home/player/game.log", true);
     CHECK(stopped.starts_with("The game stopped with an error (exit code 139). Its last lines:\n"));
     CHECK(stopped.ends_with("\nAll it wrote is in /home/player/game.log."));
+    // (A phone that made the game no swapchain; one made after another was refused is a picture.)
+    const std::string refused = "ttt2: GPU: refused (VkResult -1000000000): a swapchain 1080x2400\n";
+    const std::string none = "ttt2: GPU: no swapchain could be made\n", made = "ttt2: GPU: swapchain 2400x1080\n";
+    CHECK(stopped_text(1, refused + none, "/game.log", true).starts_with("The game showed no picture: "));
+    CHECK(stopped_text(1, refused + made, "/game.log", true).starts_with("The game stopped with an error (exit code 1)."));
 }
 
 // ---------------------------------------------------------------- the model, from golden cases' fixtures
@@ -1089,6 +1175,21 @@ void game_settings(const fs::path& golden, const fs::path& scratch) {
         // Input delay, now in Game: still display.ini's.
         h.model.activate("input-delay", h.now);
         CHECK(read(scratch / "m/display.ini").find("input_delay = yes") != std::string::npos);
+        // Display's Deep snow: on on a computer, written as no and yes again.
+        {
+            const auto snow_row = [&] {
+                const SettingsView sv = *h.model.view().settings;
+                const auto r = std::find_if(sv.display.begin(), sv.display.end(),
+                                            [](const SettingRow& row) { return row.control.id == "deep-snow"; });
+                return r == sv.display.end() ? std::optional<SettingRow>() : std::optional<SettingRow>(*r);
+            };
+            CHECK(snow_row() && snow_row()->control.checked);
+            h.model.activate("deep-snow", h.now);
+            CHECK(read(scratch / "m/display.ini").find("\ndeep_snow = no  # ") != std::string::npos);
+            CHECK(snow_row() && !snow_row()->control.checked);
+            h.model.activate("deep-snow", h.now);
+            CHECK(read(scratch / "m/display.ini").find("\ndeep_snow = yes  # ") != std::string::npos);
+        }
         // The name's keys do nothing while no name is typed.
         h.model.activate("name:done", h.now);
         CHECK_EQ(h.model.said(), std::string("no name is being typed"));
@@ -1748,6 +1849,52 @@ void windows_before(const fs::path& scratch) {
     CHECK(queries.size() == 1 && queries[0] == "save-settings");
     CHECK_EQ(model.task().view().title, std::string("Setting up the game: not started"));
 
+    // A processor the game is not built for: refused before the archive is asked for and before anything starts,
+    // whatever builds or runs the game program; what does neither goes on.
+    current = "Windows: a processor without x86-64-v3";
+    save_code.clear();
+    {
+        Facts old = f;
+        old.processor_lacks = {"AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE"};
+        old.builder = true;
+        old.install.state = InstallState::kInstalled;
+        old.install.folder = "/w/Games/TTT2";
+        LauncherModel on_old(old, parts);
+        const auto refused = [&](const std::string& title) {
+            for (int i = 0; i < 50; ++i) {
+                starter.pump();
+                on_old.tick(now += 0.05);
+            }
+            CHECK(queries.empty());
+            CHECK(!on_old.task().running());
+            CHECK_EQ(on_old.task().view().title, title);
+            CHECK(on_old.task().view().detail.find("Lacks AVX2, BMI1, BMI2") != std::string::npos);
+        };
+        queries.clear();
+        for (const char* id : {"setup", "more:setup-again"}) {
+            CHECK(on_old.activate(id, now).empty()); // (no archive to choose)
+            refused("Setting up the game: not started");
+        }
+        on_old.chosen_game("/w/Downloads/TTT2.wua", now); // (opened with the launcher)
+        on_old.chosen_folder("/w/Games/TTT2", now);
+        on_old.activate("setup-confirm", now);
+        refused("Setting up the game: not started");
+        on_old.activate("more:build", now);
+        refused("Building the game: not started");
+        on_old.activate("more:install", now);
+        refused("Installing the game: not started");
+        on_old.activate("more:update", now);
+        refused("Updating the installed game: not started");
+        on_old.activate("update", now);
+        refused("Updating the game program: not started");
+        on_old.activate("update-launcher", now);
+        for (int i = 0; i < 50; ++i) {
+            starter.pump();
+            on_old.tick(now += 0.05);
+        }
+        CHECK(!queries.empty() && queries[0] == "launcher");
+    }
+
     current = "Windows: every check's sentence";
     for (const char* code : {"inputs", "tools_folder", "installer_letters", "tools_letters", "project_length",
                              "tools_length", "no_build", "no_install", "no_paths", "no_fighters", "title"}) {
@@ -1815,6 +1962,15 @@ void update_all(const fs::path& golden, const fs::path& scratch) {
         CHECK_EQ(v.game.update[0].text,
                  display_name(h.model.facts(), "josie") + " gets the newest pack, made from your own Tekken 7.");
         CHECK_EQ(all->describe.explain, std::string("One part to bring up to date:"));
+    }});
+    // The game's program is gone: the game is built again, its record says this launcher's or not.
+    replay(installed, Caps::linux_caps(), scratch / "p1-gone", {0, [](Harness& h) {
+        Facts f = h.model.facts();
+        CHECK(!f.no_program && !update_ready(f));
+        f.no_program = true;
+        CHECK(update_ready(f) && update_plan(f).game && older_game(f).empty());
+        f.install.state = InstallState::kNone;
+        CHECK(!update_ready(f));
     }});
     current = "update plan: the game program and the fighters";
     replay(fixture(golden, "update-ready"), Caps::linux_caps(), scratch / "p2", {0, [](Harness& h) {
@@ -3451,6 +3607,15 @@ void fighters_in_a_file(const fs::path& golden, const fs::path& scratch) {
         return text;
     };
     CHECK(missing(f).find("gamescope") != std::string::npos); // (x86-64: what Tekken 7 would need is said)
+    // The launcher's own gamescope and stand-in for pactl (an AppImage's) are nothing missing; the system's Xwayland,
+    // which that gamescope needs, may be.
+    Facts brought = f;
+    brought.status->gamescope = "/usr/lib/ttt2/tools/gamescope";
+    brought.status->pactl = "/usr/share/ttt2/characters/ttt2char/pulse.py";
+    brought.status->helper = brought.status->tekken8_helper = brought.status->cc = "prebuilt";
+    CHECK_EQ(missing(brought), std::string());
+    brought.status->xwayland_missing = true;
+    CHECK_EQ(missing(brought), std::string("Xwayland (gamescope runs Tekken 7 in it)"));
     f.caps.file_first = true;
     CHECK_EQ(missing(f), std::string());
     CHECK(characters_view(f).file_first);
@@ -3523,11 +3688,847 @@ void new_exports(const fs::path& golden, const fs::path& scratch) {
     }});
 }
 
+// Settings > Display's Upscaling and Upscale to: the system's upscalers (FSR 4 where Caps::fsr4: Windows and x86-64
+// Linux; Snapdragon GSR 1 on ARM64 Linux and phones, which have no FSR), the targets at least Resolution's size, Upscale to greyed while upscaling is off (choosing it refused with the
+// row's reason), the notes; on x86-64 Linux with FSR 4 chosen, the Get FSR 4 row under Upscaling and its task.
+void upscaling(const fs::path& golden, const fs::path& scratch) {
+    const json::Value installed = fixture(golden, "installed");
+    enum System { kLinux, kLinuxArm, kWindows };
+    for (const System system : {kLinux, kLinuxArm, kWindows}) {
+        const bool windows = system == kWindows, fsr4 = system != kLinuxArm;
+        current = windows ? "upscaling (Windows)" : fsr4 ? "upscaling (Linux)" : "upscaling (Linux ARM64)";
+        const Caps caps = windows ? Caps::windows_caps()
+                                  : Caps::linux_caps(system == kLinux ? Processor::x86_64 : Processor::aarch64);
+        if (windows && !caps.fsr4) continue; // (Windows on ARM64: FSR 3 only, as ARM64 Linux)
+        const std::string dir = windows ? "w" : fsr4 ? "l" : "a";
+        replay(installed, caps, scratch / dir, {0, [&](Harness& h) {
+            const fs::path file = scratch / dir / "display.ini";
+            h.model.activate("settings", h.now);
+            const auto row = [&](const std::string& id) -> SettingRow {
+                const View v = h.model.view();
+                for (const SettingRow& r : v.settings->display)
+                    if (r.control.id == id) return r;
+                return {};
+            };
+            const auto ids = [&] {
+                std::vector<std::string> out;
+                const View v = h.model.view();
+                for (const SettingRow& r : v.settings->display) out.push_back(r.control.id);
+                return out;
+            };
+            const std::vector<std::string> order = ids();
+            const auto at = [&](const char* id) { return std::find(order.begin(), order.end(), id) - order.begin(); };
+            CHECK(at("upscaler") == at("resolution") + 1 && at("upscale-to") == at("resolution") + 2);
+            SettingRow u = row("upscaler"), t = row("upscale-to");
+            CHECK_EQ(u.name, std::string("Upscaling"));
+            CHECK((u.control.choices == (fsr4 ? std::vector<std::string>{"Off", "FSR 3", "FSR 4"}
+                                              : std::vector<std::string>{"Off", "Snapdragon GSR 1", "FSR 3"})));
+            CHECK_EQ(u.control.chosen, 0);
+            CHECK(u.control.enabled);
+            CHECK_EQ(u.notes.size(), size_t{1});
+            CHECK(!u.notes.empty() && u.notes[0].text.find(windows  ? "which Set Up Game and Update download"
+                                                           : fsr4   ? "Get FSR 4 downloads both and builds the library"
+                                                                    : "FSR 4 is offered on Windows and x86-64 Linux") !=
+                                          std::string::npos);
+            CHECK(!t.control.enabled);
+            CHECK_EQ(t.control.why, std::string("Upscaling is off."));
+            CHECK_EQ(t.control.describe.why, std::string("Upscaling is off."));
+            CHECK((t.control.choices == std::vector<std::string>{"Automatic", "1280 × 720", "1920 × 1080", "2560 × 1440",
+                                                                  "3840 × 2160", "5120 × 2880"}));
+            // Greyed: refused with its reason, nothing written.
+            h.model.choose("upscale-to", 2, h.now);
+            CHECK_EQ(h.model.said(), std::string("Upscaling is off."));
+            h.model.activate("upscale-to", h.now);
+            CHECK_EQ(h.model.said(), std::string("Upscaling is off."));
+            CHECK(h.model.display().settings().upscale_to == display::Resolution::kAuto);
+            // Sharpening, right under it, is greyed with it.
+            CHECK(at("sharpness") == at("upscale-to") + 1);
+            CHECK(!row("sharpness").control.enabled && row("sharpness").control.why == "Upscaling is off.");
+            CHECK((row("sharpness").control.choices == std::vector<std::string>{"Off", "25 %", "50 %", "75 %", "100 %"}));
+            CHECK_EQ(row("sharpness").control.chosen, 2);
+            h.model.choose("sharpness", 4, h.now);
+            CHECK_EQ(h.model.said(), std::string("Upscaling is off."));
+            CHECK(h.model.display().settings().sharpness == 50);
+            // On: FSR 3 by its index, then Upscale to takes choices; the frame rate stays as it is.
+            if (!fsr4) { // (ARM64 Linux: GSR 1 first, with words of its own)
+                CHECK(u.about.starts_with("The game draws at Resolution's size, and the upscaler makes"));
+                CHECK(t.about.starts_with("The size of the picture you see"));
+                h.model.choose("upscaler", 1, h.now);
+                CHECK(read(file).find("upscaler = gsr1") != std::string::npos);
+                CHECK(row("upscale-to").control.enabled);
+                // Sharpening is FSR's alone: greyed and refused with that reason, the saved value kept.
+                CHECK(!row("sharpness").control.enabled &&
+                      row("sharpness").control.why == "Only FSR has this setting.");
+                h.model.choose("sharpness", 4, h.now);
+                CHECK_EQ(h.model.said(), std::string("Only FSR has this setting."));
+                h.model.activate("sharpness", h.now);
+                CHECK_EQ(h.model.said(), std::string("Only FSR has this setting."));
+                CHECK(h.model.display().settings().sharpness == 50);
+            }
+            h.model.choose("upscaler", fsr4 ? 1 : 2, h.now);
+            CHECK(h.model.said().empty());
+            CHECK(read(file).find("upscaler = fsr3") != std::string::npos);
+            CHECK(row("upscale-to").control.enabled);
+            h.model.choose("sharpness", 4, h.now);
+            CHECK(h.model.said().empty() && read(file).find("sharpness = 100") != std::string::npos);
+            h.model.activate("sharpness", h.now); // (the next: round to Off)
+            CHECK_EQ(row("sharpness").control.chosen, 0);
+            h.model.choose("sharpness", 5, h.now);
+            CHECK_EQ(h.model.said(), std::string("no such choice 5"));
+            CHECK(row("frame-rate").control.enabled);
+            for (const auto& note : row("frame-rate").notes)
+                CHECK(note.text.find("pscaling") == std::string::npos);
+            CHECK(!row("resolution").notes.empty() &&
+                  row("resolution").notes[0].text.starts_with("With upscaling, Automatic draws at half of Upscale to's"));
+            // Frame rate: 60 until the player chooses more; Extra frames, right under it, greyed at 60 fps and
+            // refused with its reason, its notes those of the kind chosen (Drawn's cost as a warning).
+            CHECK((row("frame-rate").control.choices == std::vector<std::string>{"60 fps", "120 fps", "180 fps", "240 fps"}));
+            CHECK_EQ(row("frame-rate").control.chosen, 0);
+            CHECK(!row("extra-frames").control.enabled);
+            h.model.choose("frame-rate", 3, h.now);
+            CHECK(h.model.said().empty() && read(file).find("frame_rate = 240") != std::string::npos);
+            CHECK(at("extra-frames") == at("frame-rate") + 1);
+            CHECK(row("extra-frames").notes.size() == 2 && row("extra-frames").notes[0].tone == Tone::kWarning &&
+                  row("extra-frames").notes[0].text.starts_with("Costs performance: "));
+            CHECK((row("extra-frames").control.choices == std::vector<std::string>{"Drawn", "Generated"}));
+            CHECK(row("extra-frames").control.enabled && row("extra-frames").control.chosen == 0);
+            h.model.activate("extra-frames", h.now);
+            CHECK(h.model.said().empty() && row("extra-frames").control.chosen == 1);
+            CHECK(read(file).find("extra_frames = fsr") != std::string::npos);
+            for (const auto& note : row("extra-frames").notes) CHECK(note.tone != Tone::kWarning);
+            h.model.activate("frame-rate", h.now); // (the next: round to 60)
+            CHECK_EQ(row("frame-rate").control.chosen, 0);
+            CHECK(!row("extra-frames").control.enabled);
+            CHECK_EQ(row("extra-frames").control.why, std::string("At 60 fps there are no extra frames."));
+            h.model.choose("extra-frames", 0, h.now);
+            CHECK_EQ(h.model.said(), std::string("At 60 fps there are no extra frames."));
+            CHECK(h.model.display().settings().extra_frames == display::ExtraFrames::kFsr);
+            h.model.activate("frame-rate", h.now);
+            CHECK(h.model.display().settings().frame_rate == 120);
+            h.model.choose("extra-frames", 0, h.now);
+            CHECK(h.model.said().empty() && row("extra-frames").control.chosen == 0);
+            h.model.choose("upscale-to", 2, h.now); // (1920 x 1080)
+            CHECK(h.model.display().settings().upscale_to == display::Resolution::k1080);
+            const SettingRow drawn = row("resolution");
+            CHECK(!drawn.notes.empty());
+            if (!drawn.notes.empty())
+                CHECK_EQ(drawn.notes[0].text,
+                         std::string("With upscaling, Automatic draws at half of Upscale to's size (960 × 540 here)."));
+            // Resolution 1920 x 1080: the targets from it on; raised to 2560 x 1440, the target moves with it, said.
+            const auto index_of = [](display::Resolution r) {
+                return static_cast<int>(std::find(std::begin(display::kResolutions), std::end(display::kResolutions), r) -
+                                        std::begin(display::kResolutions));
+            };
+            h.model.choose("resolution", index_of(display::Resolution::k1080), h.now);
+            CHECK((row("upscale-to").control.choices ==
+                   std::vector<std::string>{"Automatic", "1920 × 1080", "2560 × 1440", "3840 × 2160", "5120 × 2880"}));
+            CHECK(row("upscale-to").control.chosen == 1);
+            h.model.choose("resolution", index_of(display::Resolution::k1440), h.now);
+            CHECK(h.model.display().settings().upscale_to == display::Resolution::k1440);
+            const std::string moved = "Upscale to moved up to 2560 × 1440: it is never below Resolution.";
+            CHECK(!row("resolution").notes.empty() && row("resolution").notes.back().text == moved);
+            CHECK(!row("upscale-to").notes.empty() && row("upscale-to").notes.back().text == moved);
+            // Accept takes the next choice, round to the first.
+            h.model.activate("upscale-to", h.now);
+            CHECK(h.model.display().settings().upscale_to == display::Resolution::k2160);
+            CHECK(row("upscale-to").notes.empty() || row("upscale-to").notes.back().text != moved);
+            h.model.activate("upscale-to", h.now);
+            h.model.activate("upscale-to", h.now);
+            CHECK(h.model.display().settings().upscale_to == display::Resolution::kAuto);
+            // FSR 4 where it is offered; written by hand elsewhere, it is shown as it is.
+            CHECK(at("get-fsr4") == static_cast<long>(order.size())); // (no Get FSR 4 without FSR 4 chosen)
+            h.model.activate("upscaler", h.now);
+            CHECK(h.model.display().settings().upscaler == (fsr4 ? display::Upscaler::kFsr4 : display::Upscaler::kOff));
+            if (!fsr4) {
+                std::ofstream(file) << "upscaler = fsr4\n";
+                h.model.activate("back", h.now);
+                h.model.activate("settings", h.now);
+                CHECK((row("upscaler").control.choices ==
+                       std::vector<std::string>{"Off", "Snapdragon GSR 1", "FSR 3", "FSR 4"}));
+                CHECK(row("upscaler").control.chosen == 3);
+                CHECK(row("get-fsr4").control.id.empty()); // (not here: the launcher cannot get it)
+                h.model.activate("get-fsr4", h.now);
+                CHECK_EQ(h.model.said(), std::string("The launcher gets FSR 4 only on x86-64 Linux."));
+                CHECK_EQ(h.model.task().last().title, std::string("Cannot get FSR 4"));
+                CHECK(!h.model.task().running());
+                h.model.activate("upscaler", h.now); // (the next: Off, and FSR 4 is no longer listed)
+                CHECK(h.model.display().settings().upscaler == display::Upscaler::kOff);
+                CHECK((row("upscaler").control.choices == std::vector<std::string>{"Off", "Snapdragon GSR 1", "FSR 3"}));
+                // A phone's: no FSR, the note says GSR 1 is for every phone.
+                h.model.mutable_facts().caps.fsr3 = false;
+                u = row("upscaler");
+                CHECK((u.control.choices == std::vector<std::string>{"Off", "Snapdragon GSR 1"}));
+                CHECK(!u.notes.empty() && u.notes[0].text.find("works on any phone's graphics chip") != std::string::npos);
+                CHECK(row("upscale-to").about.find("up to 1920 × 1080") != std::string::npos);
+                h.model.activate("upscaler", h.now);
+                CHECK(h.model.display().settings().upscaler == display::Upscaler::kGsr1);
+                h.model.activate("upscaler", h.now);
+                CHECK(h.model.display().settings().upscaler == display::Upscaler::kOff);
+            } else if (!windows) {
+                // A PC offers no GSR 1; chosen in the file, it is shown as it is.
+                std::ofstream(file) << "upscaler = gsr1\n";
+                h.model.activate("back", h.now);
+                h.model.activate("settings", h.now);
+                CHECK((row("upscaler").control.choices ==
+                       std::vector<std::string>{"Off", "Snapdragon GSR 1", "FSR 3", "FSR 4"}));
+                CHECK(row("upscaler").control.chosen == 1);
+                h.model.choose("upscaler", 3, h.now);
+                CHECK((row("upscaler").control.choices == std::vector<std::string>{"Off", "FSR 3", "FSR 4"}));
+                // Linux x86-64, FSR 4 chosen: Get FSR 4 right under Upscaling, saying the files are not here yet.
+                const std::vector<std::string> with = ids();
+                const auto get_at = std::find(with.begin(), with.end(), "get-fsr4") - with.begin();
+                const auto up_at = std::find(with.begin(), with.end(), "upscaler") - with.begin();
+                CHECK(get_at == up_at + 1);
+                SettingRow g = row("get-fsr4");
+                CHECK(g.control.kind == ActionKind::kButton && g.control.enabled);
+                CHECK_EQ(g.name, std::string("Get FSR 4"));
+                CHECK(!g.notes.empty() && g.notes[0].text.starts_with("FSR 4's files are not on this PC yet"));
+                // Its task: get_fsr4.py --progress with the importer's Python, a download's bar, Cancel offered.
+                h.starter.set_script([](Run& r) {
+                    r.lines = {{"@step download Downloading ffx-vk-linux and AMD's FSR 4 files", false},
+                               {"@progress 20000000 40000000", false},
+                               {"@step build Building ffx-vk-linux with clang++", false},
+                               {"@progress 50 99", false},
+                               {"@done", false}};
+                });
+                h.model.activate("get-fsr4", h.now);
+                CHECK(h.model.task().running());
+                CHECK(h.model.task().spec().kind == TaskKind::kFsr4);
+                CHECK_EQ(h.model.task().spec().title, std::string("Getting FSR 4"));
+                const Command c = h.model.task().spec().command;
+                CHECK(c.argv.size() >= 3 && c.argv[c.argv.size() - 2].ends_with("get_fsr4.py") &&
+                      c.argv.back() == "--progress");
+                CHECK(h.model.task().cancellable());
+                // Another press while it runs: refused, nothing more started.
+                const size_t started = h.starter.started.size();
+                h.model.activate("get-fsr4", h.now);
+                CHECK_EQ(h.model.said(), std::string("Wait for it to end, then get FSR 4."));
+                CHECK(h.model.view().dialog && h.model.view().dialog->title == "Another task is running");
+                CHECK_EQ(h.starter.started.size(), started);
+                h.model.activate("message-ok", h.now);
+                CHECK(!h.model.view().dialog);
+                h.starter.step();
+                h.starter.step();
+                CHECK_EQ(h.model.task().progress_state().detail(), std::string("20.0 of 40.0 MB"));
+                h.starter.step();
+                h.starter.step();
+                CHECK_EQ(h.model.task().progress_state().detail(), std::string("50 of 99"));
+                // Done: the files are there (the look after the task), the row says so and offers it again.
+                h.env.fsr4 = {"/home/u/.local/share/ttt2/fsr4", true, true};
+                h.settle();
+                CHECK(!h.model.task().running());
+                CHECK(h.model.task().last().ok && h.model.task().last().kind == TaskKind::kFsr4);
+                CHECK_EQ(h.model.task().last().title, std::string("FSR 4 is ready"));
+                g = row("get-fsr4");
+                CHECK_EQ(g.name, std::string("Get FSR 4 Again"));
+                CHECK(!g.notes.empty() && g.notes[0].text.starts_with("FSR 4's files are in "));
+                // Files of an older launcher's pins: Update FSR 4.
+                h.env.fsr4.current = false;
+                h.model.activate("back", h.now);
+                h.model.mutable_facts().fsr4 = h.env.fsr4;
+                h.model.activate("settings", h.now);
+                g = row("get-fsr4");
+                CHECK_EQ(g.name, std::string("Update FSR 4"));
+                CHECK(!g.notes.empty() && g.notes[0].text.starts_with("This launcher builds a newer FSR 4"));
+                // A failure says why (the missing packages, as get_fsr4.py words them); Try Again starts it again.
+                h.starter.set_script([](Run& r) {
+                    r.lines = {{"@error Building FSR 4 needs CMake 3.20 or newer. Install them with: sudo pacman -S "
+                                "--needed cmake", false}};
+                    r.code = 1;
+                });
+                h.model.activate("get-fsr4", h.now);
+                h.settle();
+                CHECK(!h.model.task().last().ok);
+                CHECK_EQ(h.model.task().last().title, std::string("Getting FSR 4 failed"));
+                CHECK(h.model.task().last().detail.find("sudo pacman -S --needed cmake") != std::string::npos);
+                const size_t before = h.starter.started.size();
+                h.model.activate("task-again", h.now);
+                CHECK(h.model.task().spec().kind == TaskKind::kFsr4);
+                CHECK_EQ(h.starter.started.size(), before + 1);
+                h.settle();
+                // Remove FSR 4: under Get FSR 4 while any file of it is there; its question; Upscaling stays as it is.
+                CHECK(row("remove-fsr4").control.id.empty());
+                h.env.fsr4.there = true;
+                h.env.fsr4.work = "/home/u/.cache/ttt2/fsr4";
+                h.model.mutable_facts().fsr4 = h.env.fsr4;
+                const std::vector<std::string> rows = ids();
+                const auto at_get = std::find(rows.begin(), rows.end(), "get-fsr4");
+                CHECK(at_get != rows.end() && at_get + 1 != rows.end() && *(at_get + 1) == "remove-fsr4");
+                h.model.activate("remove-fsr4", h.now);
+                CHECK(h.model.view().dialog && h.model.view().dialog->title == "Remove FSR 4?");
+                const std::vector<Effect> e = h.model.activate("remove-made-confirm", h.now);
+                CHECK(e.size() == 1 && e[0].kind == Effect::Kind::kRemoveMade && e[0].made == Made::kFsr4 &&
+                      e[0].made_places == (MadePlaces{h.env.fsr4.folder, h.env.fsr4.work, {}}));
+                h.env.fsr4 = {h.env.fsr4.folder, false, false};
+                h.model.made_removed({true, {}, {}}, h.now);
+                h.settle();
+                CHECK(h.model.task().last().ok && h.model.task().last().title == "FSR 4 is removed");
+                CHECK(h.model.display().settings().upscaler == display::Upscaler::kFsr4);
+                CHECK(row("remove-fsr4").control.id.empty() && row("get-fsr4").name == "Get FSR 4");
+                // Upscaling off again: Get goes; Remove is there as long as the files are.
+                h.model.choose("upscaler", 0, h.now);
+                CHECK(row("get-fsr4").control.id.empty() && row("remove-fsr4").control.id.empty());
+                h.env.fsr4.there = true;
+                h.model.mutable_facts().fsr4 = h.env.fsr4;
+                CHECK(row("remove-fsr4").control.enabled);
+            } else {
+                CHECK(row("get-fsr4").control.id.empty()); // (Windows: Set Up Game and Update get the files)
+                h.model.mutable_facts().fsr4.there = true;
+                CHECK(row("remove-fsr4").control.id.empty());
+                h.model.activate("remove-fsr4", h.now);
+                CHECK(!h.model.view().dialog);
+            }
+            h.model.choose("upscaler", 7, h.now);
+            CHECK_EQ(h.model.said(), std::string("no such choice 7"));
+        }});
+    }
+    // What Get FSR 4 left in a folder, as Linux's look reads it: ready with bridge.ini and the three files, current
+    // when bridge.ini's lock is the SHA-256 of the importer's fsr4.lock.json.
+    current = "upscaling: fsr4_files";
+    const fs::path folder = scratch / "fsr4", lock = scratch / "fsr4.lock.json";
+    fs::remove_all(folder);
+    fs::create_directories(folder);
+    std::ofstream(lock) << "{\"sdk\": \"2.4.0\"}\n";
+    CHECK(!fsr4_files(folder, lock).ready);
+    const auto pins = sha256(read(lock));
+    std::ofstream(folder / "bridge.ini") << "# made by get_fsr4.py\nbridge = libffx_vk_linux.so\nlock = "
+                                         << hex(pins.data(), pins.size()) << "\n";
+    for (const char* f : {"libffx_vk_linux.so", "amd_fidelityfx_loader_vk.dll"}) std::ofstream(folder / f) << "x";
+    CHECK(!fsr4_files(folder, lock).ready); // (the upscaler DLL is missing)
+    std::ofstream(folder / "amd_fidelityfx_upscaler_vk.dll") << "x";
+    Fsr4Files f = fsr4_files(folder, lock);
+    CHECK(f.ready && f.current && f.folder == folder);
+    std::ofstream(lock, std::ios::app) << " ";
+    f = fsr4_files(folder, lock);
+    CHECK(f.ready && !f.current);
+    CHECK(fsr4_files(folder, {}).ready && !fsr4_files(folder, {}).current);
+}
+
+// Settings > Display's Ray tracing: greyed, with the reason, until the installed game (--dlss5-check, which answers for both) has
+// said that this PC's card can; off by default; what is on can always be turned off.
+void ray_tracing(const fs::path& golden, const fs::path& scratch) {
+    const json::Value installed = fixture(golden, "installed");
+    for (const bool windows : {false, true}) {
+        current = windows ? "ray tracing (Windows)" : "ray tracing (Linux)";
+        const Caps caps = windows ? Caps::windows_caps() : Caps::linux_caps(Processor::x86_64);
+        if (!caps.ray_tracing) continue; // (Windows on ARM64)
+        const std::string dir = windows ? "w" : "l";
+        replay(installed, caps, scratch / dir, {0, [&](Harness& h) {
+            const fs::path file = scratch / dir / "display.ini";
+            const auto row = [&]() -> SettingRow {
+                const View v = h.model.view();
+                for (const SettingRow& r : v.settings->display)
+                    if (r.control.id == "ray-tracing") return r;
+                return {};
+            };
+            const auto says = [&](const std::string& text) {
+                const SettingRow r = row();
+                return std::any_of(r.notes.begin(), r.notes.end(),
+                                   [&](const Line& l) { return l.text.find(text) != std::string::npos; });
+            };
+            h.model.activate("settings", h.now);
+            Dlss5Check& check = h.model.mutable_facts().dlss5_check;
+            // The game's answer, as it says it; one from before this row does not mention it.
+            check = parse_dlss5_check(R"({"dlss5": 1, "ok": false, "reason": "vendor", "gpu": "G"})");
+            CHECK(check.state == Dlss5Check::State::kKnown && check.rays == -1);
+            CHECK(!row().control.enabled && row().control.why.find("update the game first") != std::string::npos);
+            check = parse_dlss5_check(R"({"dlss5": 1, "ok": false, "gpu": "Old card", "rays": 0, "rays_lack": "VK_KHR_ray_query"})");
+            CHECK_EQ(row().control.why, std::string("Ray tracing does not work on this PC: Old card or its driver lacks VK_KHR_ray_query."));
+            h.model.choose("ray-tracing", 2, h.now);
+            CHECK(h.model.said() == row().control.why && h.model.display().settings().ray_tracing == display::RayTracing::kOff);
+            // A card that can, though it cannot run Neural Rendering.
+            check = parse_dlss5_check(R"({"dlss5": 1, "ok": false, "reason": "vendor", "gpu": "G", "rays": 1, "rays_lack": ""})");
+            CHECK(row().control.enabled && row().control.why.empty() && row().control.chosen == 0);
+            CHECK((row().control.choices == std::vector<std::string>{"Off", "Low", "High"}));
+            CHECK_EQ(row().mark, std::string(windows ? "Experimental" : ""));
+            CHECK(says("Other graphics cards and Windows are untested") && !says("Hard work"));
+            h.model.choose("ray-tracing", 2, h.now);
+            CHECK(h.model.said().empty() && row().control.chosen == 2);
+            CHECK(read(file).find("\nray_tracing = high  # ") != std::string::npos);
+            CHECK(says("much more so without Upscaling"));
+            h.model.choose("upscaler", 1, h.now);
+            CHECK(says("holds 60 fps at 2560 × 1440") && !says("without Upscaling"));
+            // On, on a card that cannot: said, and it can be turned off (after High: Off).
+            check.rays = 0;
+            CHECK(row().control.enabled && says("does not work on this PC"));
+            h.model.activate("ray-tracing", h.now);
+            CHECK(row().control.chosen == 0 && !row().control.enabled);
+            CHECK(read(file).find("\nray_tracing = off  # ") != std::string::npos);
+        }});
+    }
+}
+
+// Android: what the app's GPU check says of Ray tracing, for the driver the game takes, in the game's place.
+void gpu_report() {
+    current = "gpu report";
+    const std::string app = "app 0.11.0 (0123abc), Maker Phone, Android 16 (API 36), arm64-v8a";
+    const auto part = [](const std::string& driver, const std::string& gpu, const std::string& rays) {
+        return "Driver: " + driver + "\nVulkan loader: 1.3.0\nDevice: " + gpu + " (graphics chip)\nNeeded:\n  yes  Vulkan 1.3\n" +
+               (rays.empty() ? std::string() : "Ray tracing on " + gpu + ": " + rays + "\n") + "Verdict: the game can run on " + gpu +
+               ".\n\nThe processor (the game's own calls, as an app may make them):\n";
+    };
+    const auto report = [&](const std::string& own, const std::string& other, const std::string& takes, const std::string& setting) {
+        return app + "\n" + own + "\n" + (other.empty() ? "" : "\n== " + takes + " (the driver the game takes)\n" + other) +
+               "\nThe game takes: " + takes + "\nVulkan driver in Settings: " + setting + "\n";
+    };
+    const auto answer = [](const std::string& text) { return parse_dlss5_check(gpu_report_answer(text)); };
+    const std::string own = "the phone's own (libvulkan.so)", gpu = "Adreno (TM) 750";
+
+    // The phone's own driver alone: it can; it cannot, and what it lacks.
+    Dlss5Check c = answer(report(part(own, gpu, "yes"), "", "the phone's own driver (chosen in Settings)", "system"));
+    CHECK(c.state == Dlss5Check::State::kKnown && c.rays == 1 && c.rays_lack.empty() && !c.ok);
+    CHECK_EQ(c.gpu, gpu);
+    c = answer(report(part(own, "Mali-G57 MC2", "no, it lacks VK_KHR_acceleration_structure"), "", "the phone's own driver", "auto"));
+    CHECK(c.state == Dlss5Check::State::kKnown && c.rays == 0);
+    CHECK(c.gpu == "Mali-G57 MC2" && c.rays_lack == "VK_KHR_acceleration_structure");
+    // Two drivers: the one the game takes counts, not the phone's own, whichever has it.
+    c = answer(report(part(own, "Adreno (TM) 740", "no, it lacks rayQuery"), part("Turnip", "Turnip Adreno (TM) 740", "yes"), "Turnip", "auto"));
+    CHECK(c.rays == 1 && c.gpu == "Turnip Adreno (TM) 740");
+    c = answer(report(part(own, gpu, "yes"), part("Turnip", "Turnip Adreno (TM) 750", "no, it lacks quad operations in pixel shaders"), "Turnip", "auto"));
+    CHECK(c.rays == 0 && c.gpu == "Turnip Adreno (TM) 750" && c.rays_lack == "quad operations in pixel shaders");
+    // A driver the player installed, its name as its package has it.
+    c = answer(report(part(own, gpu, "yes"), part("My \"best\" driver", "GPU: \"X\"", "no, it lacks VK_KHR_ray_query"), "My \"best\" driver", "custom:ab12"));
+    CHECK(c.rays == 0 && c.gpu == "GPU: \"X\"" && c.rays_lack == "VK_KHR_ray_query");
+    // No line: an older app's report, the game's driver without a device, a check that could not run, none at all. The
+    // phone's own driver's answer is not given for another's.
+    CHECK(gpu_report_answer(report(part(own, gpu, ""), "", "the phone's own driver", "auto")).empty());
+    CHECK(gpu_report_answer(report(part(own, gpu, "yes"), "No Vulkan (X): the game cannot run with it.\n", "X", "custom:ab12")).empty());
+    CHECK(gpu_report_answer(app + "\nThe check could not run: java.lang.UnsatisfiedLinkError\n").empty() && gpu_report_answer("").empty());
+    CHECK(answer("").state == Dlss5Check::State::kNoAnswer);
+
+    // Whose report it is: this version of the app on this Android, and the driver chosen in Settings now.
+    const std::string now = report(part(own, gpu, "yes"), "", "the phone's own driver", "custom:ab12");
+    CHECK(gpu_report_current(now, app, "custom:ab12"));
+    CHECK(!gpu_report_current(now, app, "custom:ab1") && !gpu_report_current(now, app, "auto"));
+    CHECK(!gpu_report_current(now, "app 0.11.1 (4567def), Maker Phone, Android 16 (API 36), arm64-v8a", "custom:ab12"));
+    CHECK(!gpu_report_current(app + "\n" + part(own, gpu, "") + "\nThe game takes: the phone's own driver\n", app, "auto")); // (an older app's)
+    CHECK(!gpu_report_current("", app, "auto"));
+}
+
+// Settings > Display's Ray tracing on a phone: the same row, answered by the app's GPU check ("android:gpu-answer"), in a
+// phone's words, marked Experimental, with what it costs said before it is turned on; asked again for another driver.
+void phone_ray_tracing(const fs::path& golden, const fs::path& scratch) {
+    current = "ray tracing (Android)";
+    struct Commands final : LinuxCommands {
+        std::optional<Command> dlss5_check(const Facts& facts) override { // (as backend_android.cpp's)
+            if (!LinuxCommands::dlss5_check(facts)) return std::nullopt;
+            return Command{{"android:gpu-answer"}, {}, {}, {}, {}};
+        }
+    } commands;
+    const Caps caps = Caps::phone_caps();
+    CHECK(caps.phone && caps.ray_tracing && !caps.dlss5 && !caps.fsr3 && !caps.fsr4 && caps.gsr1 && !caps.windows);
+    CHECK(!Caps::linux_caps(Processor::aarch64).ray_tracing && !Caps::linux_caps(Processor::aarch64).phone);
+    replay(fixture(golden, "installed"), caps, scratch, {0, [&](Harness& h) {
+        const fs::path file = scratch / "display.ini";
+        const auto row = [&]() -> SettingRow {
+            const View v = h.model.view();
+            for (const SettingRow& r : v.settings->display)
+                if (r.control.id == "ray-tracing") return r;
+            return {};
+        };
+        const auto words = [&] {
+            const SettingRow r = row();
+            std::string all = r.name + "\n" + r.about + "\n" + r.mark + "\n" + r.control.why;
+            for (const Line& l : r.notes) all += "\n" + l.text;
+            return all;
+        };
+        const auto says = [&](const std::string& text) { return words().find(text) != std::string::npos; };
+        const std::string slow = "expect far fewer frames a second", device = "Turnip Adreno (TM) 740";
+        std::string report;
+        int asked = 0;
+        bool waits = false;
+        h.starter.set_script([&](Run& r) {
+            if (r.command.argv.front() != "android:gpu-answer") return;
+            ++asked;
+            r.held = waits;
+            if (const std::string said = gpu_report_answer(report); !waits && !said.empty()) r.lines = {{said, false}};
+        });
+        // A game another version of the app built does not know the setting: it is not asked, and says to update it.
+        const std::string build = h.model.facts().this_build;
+        h.model.mutable_facts().this_build = "9.9.9-ffffffffffff";
+        h.model.activate("settings", h.now);
+        CHECK(asked == 0 && !row().control.enabled && row().control.why.find("update the game first") != std::string::npos);
+        h.model.choose("ray-tracing", 1, h.now);
+        CHECK(h.model.display().settings().ray_tracing == display::RayTracing::kOff);
+        // While the check runs: greyed, in a phone's words.
+        h.model.mutable_facts().this_build = build;
+        waits = true;
+        h.model.activate("back", h.now);
+        h.model.activate("settings", h.now);
+        CHECK_EQ(asked, 1);
+        CHECK_EQ(row().control.why, std::string("Checking whether this phone can run it…"));
+        CHECK(!row().control.enabled && !says(slow));
+        CHECK_EQ(row().mark, std::string("Experimental"));
+        // It never answers: given up after a while, a choice all the same.
+        h.now += LauncherModel::kDlss5CheckSeconds + 1;
+        h.model.tick(h.now);
+        h.settle();
+        CHECK(h.model.facts().dlss5_check.state == Dlss5Check::State::kNoAnswer && row().control.enabled && says(slow));
+        // The report is there after all: read again, and it says no.
+        waits = false;
+        report = "Ray tracing on Adreno (TM) 618: no, it lacks VK_KHR_ray_query\n";
+        h.model.ask_card_again(false, h.now);
+        h.settle();
+        CHECK_EQ(row().control.why, std::string("Ray tracing does not work on this phone: Adreno (TM) 618 or its driver lacks VK_KHR_ray_query."));
+        CHECK(!row().control.enabled && !says(slow));
+        h.model.choose("ray-tracing", 2, h.now);
+        CHECK(h.model.said() == row().control.why && h.model.display().settings().ray_tracing == display::RayTracing::kOff);
+        // The same driver's report again: its last answer stands until the new one.
+        waits = true;
+        h.model.ask_card_again(false, h.now);
+        CHECK(row().control.why.find("does not work on this phone") != std::string::npos);
+        // Another driver chosen in Settings while that runs: nothing is known until its own answer, which is yes.
+        waits = false;
+        report = "Ray tracing on Adreno (TM) 740: no, it lacks rayQuery\n== Turnip (the driver the game takes)\nRay tracing on " + device + ": yes\n";
+        h.model.ask_card_again(true, h.now);
+        CHECK(!row().control.enabled && row().control.why.find("Checking whether this phone") != std::string::npos);
+        h.settle();
+        CHECK(h.model.facts().dlss5_check.gpu == device && row().control.enabled && row().control.chosen == 0);
+        CHECK((row().control.choices == std::vector<std::string>{"Off", "Low", "High"}));
+        // What it costs and where it was made, before it is turned on; nothing of a PC's.
+        CHECK(says(slow) && says("Try Low first, and lower the Resolution") && says("Radeon RX 9060 XT; on phones it is an experiment"));
+        CHECK(!says("this PC") && !says("graphics card") && !says("Upscaling") && !says("60 fps"));
+        h.model.choose("ray-tracing", 1, h.now);
+        CHECK(h.model.said().empty() && row().control.chosen == 1 && says(slow));
+        CHECK(read(file).find("\nray_tracing = low  # ") != std::string::npos);
+        // On, with a driver that cannot: said, and it can be turned off.
+        report = "Ray tracing on Adreno (TM) 740: no, it lacks rayQuery\n";
+        h.model.ask_card_again(true, h.now);
+        h.settle();
+        CHECK(row().control.enabled && says("does not work on this phone"));
+        h.model.choose("ray-tracing", 0, h.now);
+        CHECK(row().control.chosen == 0 && !row().control.enabled);
+        CHECK(read(file).find("\nray_tracing = off  # ") != std::string::npos);
+        // Not in Settings, another driver: asked when Settings opens again.
+        h.model.activate("back", h.now);
+        asked = 0;
+        h.model.ask_card_again(true, h.now);
+        CHECK_EQ(asked, 0);
+        h.model.activate("settings", h.now);
+        CHECK_EQ(asked, 1);
+        h.settle();
+        // Nothing of Neural Rendering on a phone.
+        const View v = h.model.view();
+        for (const SettingRow& r : v.settings->display) {
+            CHECK(r.control.id.find("dlss5") == std::string::npos);
+            CHECK(r.name.find("Neural") == std::string::npos && r.about.find("Neural") == std::string::npos);
+            for (const Line& l : r.notes) CHECK(l.text.find("Neural") == std::string::npos && l.text.find("DLSS") == std::string::npos);
+        }
+    }, &commands});
+}
+
+// Settings > Display's DLSS 5 and Get Neural Rendering: greyed until the installed game (--dlss5-check) has said this PC can and
+// the files are there, with the reason; off by default; Get Neural Rendering asks for the DLL, an update of the plugin does not.
+void dlss5(const fs::path& golden, const fs::path& scratch) {
+    const json::Value installed = fixture(golden, "installed");
+    for (const bool windows : {false, true}) {
+        current = windows ? "dlss5 (Windows)" : "dlss5 (Linux)";
+        const Caps caps = windows ? Caps::windows_caps() : Caps::linux_caps(Processor::x86_64);
+        if (!caps.dlss5) continue; // (Windows on ARM64)
+        const std::string dir = windows ? "w" : "l";
+        replay(installed, caps, scratch / dir, {0, [&](Harness& h) {
+            const fs::path file = scratch / dir / "display.ini";
+            const auto row = [&](const std::string& id) -> SettingRow {
+                const View v = h.model.view();
+                for (const SettingRow& r : v.settings->display)
+                    if (r.control.id == id) return r;
+                return {};
+            };
+            const auto says = [&](const std::string& id, const std::string& text) {
+                const SettingRow r = row(id);
+                return std::any_of(r.notes.begin(), r.notes.end(),
+                                   [&](const Line& l) { return l.text.find(text) != std::string::npos; });
+            };
+            std::string answer;
+            int asked = 0;
+            const auto script = [&](Run& r) {
+                if (r.command.argv.back() == "--dlss5-check") {
+                    ++asked;
+                    if (!answer.empty()) r.lines = {{"vulkan: some line", true}, {answer, false}};
+                }
+            };
+            h.starter.set_script(script);
+            if (windows) {
+                Command play;
+                play.argv = {"C:/Games/TTT2/TTT2 Ultimate.exe"};
+                h.model.mutable_facts().windows.play = play;
+                h.model.mutable_facts().windows.root = "C:/ttt2";
+                h.model.mutable_facts().python = "C:/py/python.exe";
+            }
+            // A game another launcher built is not asked (it would start), and says to update it.
+            h.model.mutable_facts().this_build = "9.9.9-ffffffffffff";
+            h.model.activate("settings", h.now);
+            CHECK_EQ(asked, 0);
+            SettingRow d = row("dlss5");
+            CHECK(d.control.kind == ActionKind::kSwitch && !d.control.checked && !d.control.enabled);
+            CHECK(d.control.why.find("update the game first") != std::string::npos);
+            CHECK(row("get-dlss5").control.id.empty());
+            h.model.activate("dlss5", h.now);
+            CHECK(!h.model.display().settings().dlss5 && h.model.said() == d.control.why);
+            CHECK(says("dlss5", "neither AMD nor NVIDIA makes or supports it"));
+            CHECK(says("dlss5", "NVIDIA licenses its file for use with its own graphics cards"));
+            CHECK_EQ(says("dlss5", "Experimental on Windows"), windows);
+            CHECK_EQ(d.mark, std::string(windows ? "Experimental" : ""));
+            CHECK(says("dlss5", windows ? "AMD Software 25.10.2 or newer" : "Mesa 26.2 or newer"));
+            // This launcher's game: asked once, off the window's way.
+            const auto ask_again = [&](const std::string& with) {
+                answer = with;
+                h.model.mutable_facts().dlss5_check = {};
+                h.model.activate("back", h.now);
+                h.model.activate("settings", h.now);
+            };
+            h.env.built = "9.9.9-ffffffffffff";
+            h.model.mutable_facts().game_built = h.env.built;
+            ask_again(R"({"dlss5": 1, "ok": false, "reason": "architecture", "gpu": "AMD Radeon RX 7800 XT", "need": "", )"
+                      R"("driver": "26.12.1", "folder": "missing", "text": "x"})");
+            CHECK_EQ(asked, 1);
+            CHECK_EQ(row("dlss5").control.why, std::string("Checking whether this PC can run it…"));
+            h.settle();
+            CHECK_EQ(row("dlss5").control.why,
+                     std::string("Neural Rendering is not supported on this PC: it needs an RDNA 4 card (AMD Radeon RX 9000 series), and this PC has AMD "
+                                 "Radeon RX 7800 XT."));
+            CHECK(row("get-dlss5").control.id.empty());
+            h.model.activate("back", h.now);
+            h.model.activate("settings", h.now);
+            CHECK_EQ(asked, 1); // (its answer is kept)
+            ask_again(R"({"dlss5": 1, "ok": false, "reason": "driver", "gpu": "G", "driver": "D 1", "need": "N 2"})");
+            h.settle();
+            CHECK(row("dlss5").control.why.find("N 2 or newer, and this PC has D 1") != std::string::npos);
+            // A game that never answers is given up.
+            const std::string can = R"({"dlss5": 1, "ok": true, "reason": "ok", "gpu": "AMD Radeon RX 9060 XT", "need": "", )"
+                                    R"("driver": "Mesa 26.3.1", "folder": "missing", "text": "x"})";
+            ask_again(can);
+            h.model.tick(h.now + LauncherModel::kDlss5CheckSeconds + 1);
+            h.settle();
+            CHECK(h.model.facts().dlss5_check.state == Dlss5Check::State::kNoAnswer);
+            ask_again(can);
+            h.settle();
+            // It can, without the files: Get Neural Rendering right under it, the switch says so.
+            d = row("dlss5");
+            CHECK(!d.control.enabled && d.control.why.find("Get Neural Rendering, below") != std::string::npos);
+            SettingRow g = row("get-dlss5");
+            CHECK(g.control.enabled && g.name == "Get Neural Rendering" && g.control.kind == ActionKind::kButton);
+            CHECK(says("get-dlss5", "Experimental on Windows") == windows && g.mark == d.mark);
+            const std::vector<Effect> choose = h.model.activate("get-dlss5", h.now);
+            CHECK(choose.size() == 1 && choose[0].kind == Effect::Kind::kChooseCopy && choose[0].text == kDlss5Dll);
+            CHECK(!h.model.task().running());
+            CHECK(h.model.chosen_copy(kDlss5Dll, {}, h.now).empty() && !h.model.task().running()); // (none chosen)
+            h.model.chosen_copy(kDlss5Dll, "/games/x/nvngx_dlssnr.dll", h.now);
+            CHECK(h.model.task().running() && h.model.task().spec().kind == TaskKind::kDlss5);
+            const std::vector<std::string> argv = h.model.task().spec().command.argv;
+            CHECK(std::find(argv.begin(), argv.end(), "/games/x/nvngx_dlssnr.dll") != argv.end());
+            CHECK(std::find(argv.begin(), argv.end(), windows ? "dlss5" : "--dll") != argv.end());
+            CHECK(h.model.task().cancellable());
+            h.env.dlss5 = {"/data/dlss5", true, true, false};
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            h.settle();
+            CHECK_EQ(h.model.task().last().title, std::string("Neural Rendering is ready"));
+            // There: it can be switched on, which display.ini says; Get Neural Rendering Again asks for the DLL as before.
+            CHECK(row("dlss5").control.enabled && !row("dlss5").control.checked);
+            CHECK_EQ(row("get-dlss5").name, std::string("Get Neural Rendering Again"));
+            h.model.activate("dlss5", h.now);
+            CHECK(row("dlss5").control.checked && read(file).find("\ndlss5 = on  # ") != std::string::npos);
+            CHECK(says("dlss5", "the game draws 60 pictures a second"));
+            h.model.choose("frame-rate", 1, h.now);
+            CHECK(h.model.display().settings().extra_frames == display::ExtraFrames::kDrawn);
+            for (const char* id : {"dlss5", "frame-rate", "extra-frames"})
+                CHECK(says(id, "the game stays at 60 fps while Extra frames is Drawn: choose Generated for 120 fps"));
+            h.model.choose("extra-frames", 1, h.now);
+            for (const char* id : {"dlss5", "frame-rate", "extra-frames"}) CHECK(!says(id, "stays at 60 fps while"));
+            // A PC that cannot run it any more: it can still be switched off.
+            h.model.mutable_facts().dlss5_check.ok = false;
+            h.model.mutable_facts().dlss5_check.reason = "vendor";
+            CHECK(row("dlss5").control.enabled && says("dlss5", "Neural Rendering is not supported on this PC"));
+            h.model.mutable_facts().dlss5_check.ok = true;
+            // The game stopped while starting it: shown off, with why; switched on again, the marker file goes.
+            const fs::path folder = scratch / dir / "dlss5";
+            fs::create_directories(folder);
+            std::ofstream(folder / kDlss5Marker) << "x";
+            h.env.dlss5 = {folder, true, true, true};
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            CHECK(!row("dlss5").control.checked && row("dlss5").control.enabled);
+            CHECK(says("dlss5", "turned off because the game stopped while starting it"));
+            h.model.mutable_facts().game_running = true; // (while the game runs, the file is only its start)
+            CHECK(row("dlss5").control.checked);
+            h.model.mutable_facts().game_running = false;
+            h.model.activate("dlss5", h.now);
+            CHECK(row("dlss5").control.checked && !fs::exists(folder / kDlss5Marker));
+            CHECK(h.model.display().settings().dlss5);
+            h.model.activate("dlss5", h.now);
+            CHECK(!h.model.display().settings().dlss5 && read(file).find("\ndlss5 = off  # ") != std::string::npos);
+            // Files of an older launcher: updated at once, without the DLL.
+            h.env.dlss5 = {folder, true, false, false};
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            CHECK_EQ(row("get-dlss5").name, std::string("Update Neural Rendering"));
+            h.model.mutable_facts().game_running = true;
+            CHECK(h.model.activate("get-dlss5", h.now).empty() && !h.model.task().running());
+            h.model.mutable_facts().game_running = false;
+            h.starter.set_script([](Run& r) {
+                r.lines = {{"@error Building Neural Rendering needs CMake", false}};
+                r.code = 1;
+            });
+            CHECK(h.model.activate("get-dlss5", h.now).empty() && h.model.task().running());
+            CHECK(h.model.task().spec().file.empty());
+            h.settle();
+            CHECK_EQ(h.model.task().last().title, std::string("Getting Neural Rendering failed"));
+            h.starter.set_script(script);
+            // Remove Neural Rendering: under Get while any file of it is there, also on a PC that cannot run it any more
+            // or while the game has not answered; its question; then it is off, and Get is offered.
+            CHECK(row("remove-dlss5").control.id.empty());
+            h.model.activate("remove-dlss5", h.now);
+            CHECK(!h.model.view().dialog && h.model.said() == "nothing to remove");
+            h.env.dlss5.there = true;
+            h.env.dlss5.work = scratch / dir / "work";
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            for (const bool ready : {true, false}) {
+                h.model.mutable_facts().dlss5.ready = ready;
+                for (const char* reason : {"", "vendor", "driver"}) {
+                    h.model.mutable_facts().dlss5_check.state = Dlss5Check::State::kKnown;
+                    h.model.mutable_facts().dlss5_check.ok = !*reason;
+                    h.model.mutable_facts().dlss5_check.reason = reason;
+                    const std::vector<SettingRow> rows = h.model.view().settings->display;
+                    const auto at = [&](const std::string& id) {
+                        return std::find_if(rows.begin(), rows.end(), [&](const SettingRow& r) { return r.control.id == id; }) -
+                               rows.begin();
+                    };
+                    CHECK(at("remove-dlss5") == at("dlss5") + (*reason ? 1 : 2));
+                    CHECK(row("remove-dlss5").control.enabled && says("remove-dlss5", "The files are in "));
+                }
+            }
+            for (const auto state : {Dlss5Check::State::kNotAsked, Dlss5Check::State::kAsking, Dlss5Check::State::kNoAnswer}) {
+                h.model.mutable_facts().dlss5_check.state = state;
+                CHECK(row("remove-dlss5").control.enabled);
+            }
+            h.model.mutable_facts().dlss5_check = {Dlss5Check::State::kKnown, true, "ok", "", "", "", "broken", "", 1, ""};
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            h.model.mutable_facts().game_running = true;
+            CHECK(!row("remove-dlss5").control.enabled &&
+                  row("remove-dlss5").control.why == "The game is running: quit it first.");
+            h.model.activate("remove-dlss5", h.now);
+            CHECK(!h.model.view().dialog && h.model.said() == "The game is running: quit it first.");
+            h.model.mutable_facts().game_running = false;
+            h.model.mutable_facts().dlss5_check.folder = "ready";
+            h.model.activate("dlss5", h.now);
+            CHECK(h.model.display().settings().dlss5);
+            CHECK(h.model.activate("remove-dlss5", h.now).empty() && !h.model.task().running());
+            std::optional<Dialog> q = h.model.view().dialog;
+            CHECK(q && q->id == "remove-made" && q->title == "Remove Neural Rendering?" && q->default_id == q->cancel);
+            CHECK(q && q->lines.size() == 4 && q->lines[1].text == shown_path(folder) &&
+                  q->lines[2].text.starts_with("Your own nvngx_dlssnr.dll is not touched.") &&
+                  q->lines[3].text.starts_with("Get Neural Rendering brings it back"));
+            CHECK(h.model.activate("remove-made-cancel", h.now).empty() && !h.model.view().dialog);
+            CHECK(!h.model.task().running() && h.model.display().settings().dlss5);
+            // The game started while the question was open: refused.
+            h.model.activate("remove-dlss5", h.now);
+            h.model.mutable_facts().game_running = h.env.running_outside = true;
+            CHECK(h.model.activate("remove-made-confirm", h.now).empty() && !h.model.task().running());
+            CHECK_EQ(h.model.task().last().title, std::string("The game is running"));
+            h.model.mutable_facts().game_running = h.env.running_outside = false;
+            // In use: nothing changed, it stays on and Remove can be chosen again.
+            const auto confirm = [&] {
+                h.model.activate("remove-dlss5", h.now);
+                const std::vector<Effect> e = h.model.activate("remove-made-confirm", h.now);
+                CHECK(e.size() == 1 && e[0].kind == Effect::Kind::kRemoveMade && e[0].made == Made::kDlss5 &&
+                      e[0].made_places.folder == folder && e[0].made_places.work == scratch / dir / "work");
+                CHECK(h.model.task().running() && !h.model.task().cancellable());
+                CHECK_EQ(h.model.task().spec().title, std::string("Removing Neural Rendering"));
+            };
+            confirm();
+            CHECK_EQ(row("remove-dlss5").control.why, std::string("Another task is running: wait for it to end."));
+            h.model.made_removed({false, {}, {{folder / "ttt2_nr.dll", "in use"}}}, h.now);
+            CHECK(!h.model.task().last().ok && h.model.task().last().title == "Neural Rendering could not be removed");
+            CHECK(h.model.task().last().detail.find("ttt2_nr.dll: in use. Nothing was changed. Close what uses it") !=
+                  std::string::npos);
+            CHECK(h.model.display().settings().dlss5 && row("remove-dlss5").control.enabled);
+            // Try Again asks again; a part of it gone: off, and still there to remove.
+            h.model.activate("task-again", h.now);
+            CHECK(h.model.view().dialog && h.model.view().dialog->id == "remove-made");
+            h.model.activate("remove-made-cancel", h.now);
+            confirm();
+            h.env.dlss5.ready = h.env.dlss5.current = false;
+            h.model.made_removed({true, {}, {{folder / "model/a.bin", "in use"}}}, h.now);
+            CHECK(!h.model.task().last().ok && h.model.task().last().detail.find("Nothing was changed") == std::string::npos);
+            CHECK(!h.model.display().settings().dlss5 && read(file).find("\ndlss5 = off  # ") != std::string::npos);
+            CHECK(row("remove-dlss5").control.enabled);
+            // All of it: what the player put there is named, the game is asked again, Get is offered.
+            confirm();
+            h.env.dlss5.there = false;
+            answer = can;
+            const int before_asked = asked;
+            h.model.made_removed({true, {"mine.txt"}, {}}, h.now);
+            h.settle();
+            CHECK(h.model.task().last().ok && h.model.task().last().title == "Neural Rendering is removed");
+            CHECK(h.model.task().last().detail.find("as the launcher did not make them: mine.txt.") != std::string::npos);
+            CHECK_EQ(asked, before_asked + 1);
+            CHECK(row("remove-dlss5").control.id.empty() && row("get-dlss5").name == "Get Neural Rendering");
+            CHECK(!row("dlss5").control.checked && row("dlss5").control.why.find("Get Neural Rendering, below") != std::string::npos);
+            h.env.dlss5 = {folder, true, false, false};
+            h.model.mutable_facts().dlss5 = h.env.dlss5;
+            // Damaged ones: got anew, from the DLL.
+            h.model.mutable_facts().dlss5_check.state = Dlss5Check::State::kKnown;
+            h.model.mutable_facts().dlss5_check.ok = true;
+            h.model.mutable_facts().dlss5_check.folder = "broken";
+            CHECK_EQ(row("get-dlss5").name, std::string("Get Neural Rendering"));
+            CHECK(!row("dlss5").control.enabled && says("get-dlss5", "are damaged"));
+            CHECK_EQ(h.model.activate("get-dlss5", h.now).size(), size_t{1});
+        }});
+    }
+    current = "dlss5 (Linux ARM64)";
+    replay(installed, Caps::linux_caps(Processor::aarch64), scratch / "a", {0, [&](Harness& h) {
+        h.model.activate("settings", h.now);
+        const View v = h.model.view();
+        for (const SettingRow& r : v.settings->display) CHECK(!r.control.id.ends_with("dlss5"));
+    }});
+    // What Get Neural Rendering left in a folder: ready with every file dlss5.json lists, current when its recipe is this
+    // launcher's (the plugin's sources and the lock: any of them changed makes another).
+    current = "dlss5: dlss5_files";
+    const fs::path folder = scratch / "files", tree = scratch / "tree";
+    fs::remove_all(folder);
+    fs::remove_all(tree);
+    fs::create_directories(folder / "root");
+    CHECK(!dlss5_files(folder, "r").ready && !dlss5_files({}, "r").ready);
+    CHECK(!dlss5_files(folder, "r").there && !dlss5_files({}, "r").there);
+    std::ofstream(folder / "dlss5.json") << R"({"format": 1, "recipe": "r", "files": [{"path": "root/a", "size": 2}]})";
+    CHECK(!dlss5_files(folder, "r").ready);
+    std::ofstream(folder / "root/a") << "xy";
+    CHECK(dlss5_files(folder, "r").ready && dlss5_files(folder, "r").current && !dlss5_files(folder, "r").stopped);
+    CHECK(dlss5_files(folder, "q").ready && !dlss5_files(folder, "q").current && !dlss5_files(folder, {}).current);
+    std::ofstream(folder / kDlss5Marker) << "x";
+    CHECK(dlss5_files(folder, "r").stopped);
+    std::ofstream(folder / "root/a") << "xyz";
+    CHECK(!dlss5_files(folder, "r").ready && dlss5_files(folder, "r").there); // (damaged)
+    CHECK(dlss5_recipe(tree / "0/tools/characters").empty());
+    std::set<std::string> recipes;
+    for (int i = 0; i < 4; ++i) {
+        const fs::path root = tree / std::to_string(i + 1);
+        fs::create_directories(root / "tools/characters/ttt2char");
+        fs::create_directories(root / "plugins/nr/src/__pycache__");
+        fs::create_directories(root / "runtime/src/gpu/vulkan");
+        std::ofstream(root / "tools/characters/ttt2char/dlss5.lock.json") << (i == 1 ? "{ }" : "{}");
+        std::ofstream(root / "plugins/nr/CMakeLists.txt") << "project(x)\n";
+        std::ofstream(root / "plugins/nr/src/a.cpp") << (i == 2 ? "b" : "a");
+        std::ofstream(root / "plugins/nr/README.md") << i;
+        std::ofstream(root / "plugins/nr/src/__pycache__/x.py") << i;
+        std::ofstream(root / "runtime/src/gpu/vulkan/nr_plugin.h") << (i == 3 ? "#define A 2\n" : "#define A 1\n");
+        recipes.insert(dlss5_recipe(root / "tools/characters"));
+    }
+    CHECK_EQ(recipes.size(), size_t{4});
+    // (As dlss5.py's recipe_id has it: tools/characters/tests/test_dlss5.py works out the same tree.)
+    CHECK_EQ(dlss5_recipe(tree / "1/tools/characters"), std::string("471ac3805fb17b2ffb4ef02b2b52fc397d6d6855fd925afc7ea7bf5b0e326bf2"));
+    CHECK(parse_dlss5_check("").state == Dlss5Check::State::kNoAnswer);
+    CHECK(parse_dlss5_check("{\"other\": 1}\n").state == Dlss5Check::State::kNoAnswer);
+}
+
 void units(const fs::path& golden, const fs::path& scratch) {
     const int before = failures, made = checks;
     keys();
     display(scratch / "display");
     game_settings(golden, scratch / "game");
+    upscaling(golden, scratch / "upscaling");
+    ray_tracing(golden, scratch / "rays");
+    gpu_report();
+    phone_ray_tracing(golden, scratch / "phone-rays");
+    dlss5(golden, scratch / "dlss5");
     task_runner();
     windows_worker_bar();
     self_update();

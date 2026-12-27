@@ -49,6 +49,7 @@ model::Facts start_facts(const Places& places, const fs::path& here, const fs::p
     f.importer = find_importer(here, TTT2_LAUNCHER_SOURCE_IMPORTER);
     f.python = find_python(here);
     f.builder = there(f.kit / "bin/ttt2-build");
+    f.own_compiler = kit_compiler(f.kit).has_value();
     f.this_build = kit_version(f.kit);
     f.build_commit = *kBuildCommit ? kBuildCommit : build_commit(f.this_build);
     f.chosen_game = chosen_game;
@@ -98,8 +99,24 @@ void LinuxEnvironment::look(model::Facts& facts) {
     facts.install = find_install(places_);
     const bool installed = facts.install.state == InstallState::kInstalled;
     facts.game_built = installed ? built_version(facts.install.folder) : std::string();
+    facts.no_program = installed && !has_program(facts.install.folder);
     facts.icon = installed && there(facts.install.folder / "icon.png");
     if (!facts.game_started_here) facts.game_running = game_runs(facts);
+    if (facts.caps.fsr4_get) {
+        // (Where the game looks: $TTT2_FSR4_DIR, else the data folder's fsr4; get_fsr4.py puts them there.)
+        const char* own = std::getenv("TTT2_FSR4_DIR");
+        facts.fsr4 = model::fsr4_files(own && *own ? fs::path(own) : places_.data / "ttt2" / "fsr4",
+                                       facts.importer.empty() ? fs::path() : facts.importer / "ttt2char" / "fsr4.lock.json");
+        facts.fsr4.work = places_.shader_cache() / "fsr4";
+    }
+    if (facts.caps.dlss5) {
+        // (Where the game looks: $TTT2_DLSS5_DIR, else the data folder's dlss5; get_dlss5.py puts them there.)
+        const char* own = std::getenv("TTT2_DLSS5_DIR");
+        facts.dlss5 = model::dlss5_files(own && *own ? fs::path(own) : places_.data / "ttt2" / "dlss5",
+                                         model::dlss5_recipe(facts.importer));
+        facts.dlss5.work = places_.shader_cache() / "dlss5";
+        facts.dlss5.cache = places_.shader_cache() / "nr"; // (runtime/src/gpu/dlss5.cpp cache_directory)
+    }
 }
 
 bool LinuxEnvironment::game_runs(const model::Facts& facts) {

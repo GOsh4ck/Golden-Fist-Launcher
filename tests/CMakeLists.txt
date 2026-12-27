@@ -253,6 +253,8 @@ if(Python3_Interpreter_FOUND)
     if(character_import_modules EQUAL 0)
         add_test(NAME character_import_test
             COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tools/characters/tests")
+        # (About a minute on CI: started among the first in ctest -j.)
+        set_tests_properties(character_import_test PROPERTIES COST 50)
     else()
         message(STATUS "character_import_test disabled: needs Python 3 with numpy and Pillow")
     endif()
@@ -277,12 +279,210 @@ if(NOT WIN32)
     add_test(NAME shader_translate_test COMMAND shader_translate_test)
 endif()
 
+# The built-in FSR 3.1's shaders (gpu/vulkan/fsr3/shader_blobs.cpp), no GPU: every permutation the game asks for
+# compiles with shaderc and reflects as AMD's Vulkan backend needs, with half precision off and on; then the same
+# from the disk cache.
+if(TARGET ttt2_fsr3)
+    add_executable(fsr3_shader_test fsr3_shader_test.cpp)
+    target_compile_features(fsr3_shader_test PRIVATE cxx_std_20)
+    target_include_directories(fsr3_shader_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    set(fsr3_sdk ${CMAKE_SOURCE_DIR}/runtime/third_party/fidelityfx-sdk-1.1.4/sdk)
+    target_include_directories(fsr3_shader_test SYSTEM PRIVATE ${fsr3_sdk}/include ${fsr3_sdk}/src/components
+        ${fsr3_sdk}/src/backends/shared)
+    target_compile_options(fsr3_shader_test PRIVATE -UNDEBUG -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(fsr3_shader_test PRIVATE ttt2_fsr3)
+    set(fsr3_shader_cache ${CMAKE_CURRENT_BINARY_DIR}/fsr3_shader_test_cache)
+    add_test(NAME fsr3_shader_test COMMAND fsr3_shader_test ${fsr3_shader_cache} fresh)
+    add_test(NAME fsr3_shader_cache_test COMMAND fsr3_shader_test ${fsr3_shader_cache} cached)
+    set_tests_properties(fsr3_shader_test PROPERTIES FIXTURES_SETUP fsr3_shader_cache COST 30)
+    set_tests_properties(fsr3_shader_cache_test PROPERTIES FIXTURES_REQUIRED fsr3_shader_cache)
+    # On a GPU, by hand (not a ctest: CI has none): the built-in FSR 3.1 through the FFX API on its own Vulkan
+    # device, 640x360 -> 1920x1080 on a moving scene, checked against the scene and a bilinear stretch.
+    add_executable(fsr3_smoke fsr3_smoke.cpp)
+    target_compile_features(fsr3_smoke PRIVATE cxx_std_20)
+    target_include_directories(fsr3_smoke PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_include_directories(fsr3_smoke SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/launcher/ui/third_party)
+    target_compile_options(fsr3_smoke PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(fsr3_smoke PRIVATE ttt2_upscale ${SHADERC_LIBRARY})
+
+    # Its frame generation, the same way (by hand: it needs a GPU).
+    add_executable(framegen_smoke framegen_smoke.cpp)
+    target_compile_features(framegen_smoke PRIVATE cxx_std_20)
+    target_include_directories(framegen_smoke PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_include_directories(framegen_smoke SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/launcher/ui/third_party)
+    target_compile_options(framegen_smoke PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(framegen_smoke PRIVATE ttt2_upscale ${SHADERC_LIBRARY})
+endif()
+
+# Snapdragon GSR 1's shader (gpu/vulkan/gsr1.h), no GPU: Qualcomm's file as the game compiles it.
+add_executable(gsr1_shader_test gsr1_shader_test.cpp)
+target_compile_features(gsr1_shader_test PRIVATE cxx_std_20)
+target_include_directories(gsr1_shader_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_options(gsr1_shader_test PRIVATE -UNDEBUG -Wall -Wextra)
+target_link_libraries(gsr1_shader_test PRIVATE ttt2_gsr1)
+add_test(NAME gsr1_shader_test COMMAND gsr1_shader_test)
+if(NOT ANDROID)
+    # On a GPU, by hand (not a ctest: CI has none): its picture checked against a bilinear stretch, and its time.
+    add_executable(gsr1_smoke gsr1_smoke.cpp)
+    target_compile_features(gsr1_smoke PRIVATE cxx_std_20)
+    target_include_directories(gsr1_smoke PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_include_directories(gsr1_smoke SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/launcher/ui/third_party)
+    target_compile_options(gsr1_smoke PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(gsr1_smoke PRIVATE ttt2_gsr1 ttt2_upscale ${SHADERC_LIBRARY})
+endif()
+
+# The thread that writes the shader caches to the disk (gpu/vulkan/write_behind.h).
+find_package(Threads REQUIRED)
+add_executable(write_behind_test write_behind_test.cpp)
+target_include_directories(write_behind_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(write_behind_test PRIVATE cxx_std_20)
+target_compile_options(write_behind_test PRIVATE -UNDEBUG -Wall -Wextra)
+target_link_libraries(write_behind_test PRIVATE Threads::Threads)
+add_test(NAME write_behind_test COMMAND write_behind_test)
+
 # Which draws may be left out while their shader is made in the background (gpu/vulkan/leave_out.h).
 add_executable(leave_out_test leave_out_test.cpp)
 target_include_directories(leave_out_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
 target_compile_features(leave_out_test PRIVATE cxx_std_20)
 target_compile_options(leave_out_test PRIVATE -UNDEBUG -Wall -Wextra)
 add_test(NAME leave_out_test COMMAND leave_out_test)
+
+# The load screen that waits for the stage's traced light (gpu/light_wait.h).
+add_executable(light_wait_test light_wait_test.cpp)
+target_include_directories(light_wait_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(light_wait_test PRIVATE cxx_std_20)
+target_compile_options(light_wait_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME light_wait_test COMMAND light_wait_test)
+
+# Threads that finish each other's jobs (gpu/vulkan/jobs.h).
+add_executable(jobs_test jobs_test.cpp)
+target_include_directories(jobs_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(jobs_test PRIVATE cxx_std_20)
+target_compile_options(jobs_test PRIVATE -UNDEBUG -Wall -Wextra)
+target_link_libraries(jobs_test PRIVATE Threads::Threads)
+add_test(NAME jobs_test COMMAND jobs_test)
+
+# The ray traced shadows' parts that need no GPU (latte/shadow_lookup.h, gpu/vulkan/ray_shadow_math.h).
+if(TARGET cafe_latte)
+    add_executable(ray_shadow_test ray_shadow_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/vulkan/memory_watch.cpp)
+    target_include_directories(ray_shadow_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_compile_features(ray_shadow_test PRIVATE cxx_std_20)
+    target_compile_options(ray_shadow_test PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_libraries(ray_shadow_test PRIVATE cafe_latte)
+    add_test(NAME ray_shadow_test COMMAND ray_shadow_test)
+
+    # And the traced light's (latte/traced_light.h, gpu/room_light.h).
+    add_executable(traced_light_test traced_light_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/room_light.cpp)
+    target_include_directories(traced_light_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_compile_features(traced_light_test PRIVATE cxx_std_20)
+    target_compile_options(traced_light_test PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_libraries(traced_light_test PRIVATE cafe_latte)
+    add_test(NAME traced_light_test COMMAND traced_light_test)
+
+    # And the studio of the fighters' intros (gpu/studio.h).
+    add_executable(studio_test studio_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/studio.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/room_light.cpp
+                   ${CMAKE_SOURCE_DIR}/runtime/src/gpu/stage_files.cpp)
+    target_include_directories(studio_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+    target_compile_features(studio_test PRIVATE cxx_std_20)
+    target_compile_options(studio_test PRIVATE -UNDEBUG -Wall -Wextra)
+    add_test(NAME studio_test COMMAND studio_test)
+
+    # What the processor does of tracing a room's light (gpu/vulkan/room_tracer.h).
+    find_package(Vulkan)
+    if(Vulkan_FOUND)
+        add_executable(room_tracer_test room_tracer_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/vulkan/room_tracer_points.cpp)
+        target_include_directories(room_tracer_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+        target_compile_features(room_tracer_test PRIVATE cxx_std_20)
+        target_compile_options(room_tracer_test PRIVATE -UNDEBUG -Wall -Wextra)
+        add_test(NAME room_tracer_test COMMAND room_tracer_test)
+    endif()
+endif()
+
+# A stage's fireworks as light sources, on files made by the test (gpu/stage_fireworks.h).
+add_executable(stage_fireworks_test stage_fireworks_test.cpp)
+target_link_libraries(stage_fireworks_test PRIVATE cafe_title)
+target_compile_options(stage_fireworks_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME stage_fireworks_test COMMAND stage_fireworks_test)
+
+# And its room and lamps for the traced light (gpu/stage_scene.h).
+add_executable(stage_scene_test stage_scene_test.cpp)
+target_link_libraries(stage_scene_test PRIVATE cafe_title)
+target_compile_options(stage_scene_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME stage_scene_test COMMAND stage_scene_test)
+
+# Which picture a frame belongs to, and where what moves is then: with extra frames too (gpu/picture_time.h).
+add_executable(picture_time_test picture_time_test.cpp)
+target_include_directories(picture_time_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(picture_time_test PRIVATE cxx_std_20)
+target_compile_options(picture_time_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME picture_time_test COMMAND picture_time_test)
+
+# When the upscaler's history starts again: a cut, not a fast flight of the camera (gpu/vulkan/camera_cut.h).
+add_executable(camera_cut_test camera_cut_test.cpp)
+target_include_directories(camera_cut_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(camera_cut_test PRIVATE cxx_std_20)
+target_compile_options(camera_cut_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME camera_cut_test COMMAND camera_cut_test)
+
+# Which heads get neural rendering's run of their own, their boxes and cells (gpu/vulkan/nr_heads.h).
+add_executable(nr_heads_test nr_heads_test.cpp)
+target_include_directories(nr_heads_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(nr_heads_test PRIVATE cxx_std_20)
+target_compile_options(nr_heads_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME nr_heads_test COMMAND nr_heads_test)
+
+# Its speed guard (gpu/vulkan/nr_guard.h).
+add_executable(nr_guard_test nr_guard_test.cpp)
+target_include_directories(nr_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(nr_guard_test PRIVATE cxx_std_20)
+target_compile_options(nr_guard_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME nr_guard_test COMMAND nr_guard_test)
+
+# DLSS 5's folder, the cards that can, the marker file (gpu/dlss5.h).
+add_executable(dlss5_test dlss5_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/dlss5.cpp)
+target_include_directories(dlss5_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(dlss5_test PRIVATE cxx_std_20)
+target_compile_options(dlss5_test PRIVATE -UNDEBUG -Wall -Wextra)
+if(WIN32)
+    target_link_libraries(dlss5_test PRIVATE bcrypt)
+else()
+    find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+    target_link_libraries(dlss5_test PRIVATE OpenSSL::Crypto)
+endif()
+add_test(NAME dlss5_test COMMAND dlss5_test)
+
+# What the light by rays needs of a Vulkan device, asked of made-up drivers (gpu/vulkan/ray_needs.h; the headers only,
+# no driver is loaded).
+find_package(Vulkan)
+if(Vulkan_INCLUDE_DIRS)
+    add_executable(ray_needs_test ray_needs_test.cpp)
+    target_include_directories(ray_needs_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+    target_compile_features(ray_needs_test PRIVATE cxx_std_20)
+    target_compile_options(ray_needs_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    add_test(NAME ray_needs_test COMMAND ray_needs_test)
+
+    # What a swapchain is asked for where it is refused (gpu/vulkan/swapchain_asks.h; the headers only too).
+    add_executable(swapchain_asks_test swapchain_asks_test.cpp)
+    target_include_directories(swapchain_asks_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+    target_compile_features(swapchain_asks_test PRIVATE cxx_std_20)
+    target_compile_options(swapchain_asks_test PRIVATE -Wall -Wextra)
+    add_test(NAME swapchain_asks_test COMMAND swapchain_asks_test)
+
+    # Which memory guest memory becomes (gpu/vulkan/guest_memory_type.h).
+    add_executable(guest_memory_type_test guest_memory_type_test.cpp)
+    target_include_directories(guest_memory_type_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+    target_compile_features(guest_memory_type_test PRIVATE cxx_std_20)
+    target_compile_options(guest_memory_type_test PRIVATE -Wall -Wextra)
+    add_test(NAME guest_memory_type_test COMMAND guest_memory_type_test)
+endif()
+
+# Neural rendering's test panel: its steps, keys and the line it prints (gpu/nr_panel.h).
+add_executable(nr_panel_test nr_panel_test.cpp ${CMAKE_SOURCE_DIR}/runtime/src/gpu/nr_panel.cpp
+               ${CMAKE_SOURCE_DIR}/runtime/src/gpu/overlay.cpp)
+target_include_directories(nr_panel_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(nr_panel_test PRIVATE cxx_std_20)
+target_compile_options(nr_panel_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME nr_panel_test COMMAND nr_panel_test)
 
 # Eliza's scoped native Tag Assault lifetime; no game assets required.
 add_executable(eliza_assist_test eliza_assist_test.cpp)
@@ -345,6 +545,13 @@ target_include_directories(test_record_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/
 target_compile_features(test_record_test PRIVATE cxx_std_20)
 target_compile_options(test_record_test PRIVATE -UNDEBUG -Wall -Wextra)
 add_test(NAME test_record_test COMMAND test_record_test)
+
+# The developer switch that lets test routes win or lose a match (title/test_weak.h).
+add_executable(test_weak_test test_weak_test.cpp)
+target_include_directories(test_weak_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src)
+target_compile_features(test_weak_test PRIVATE cxx_std_20)
+target_compile_options(test_weak_test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME test_weak_test COMMAND test_weak_test)
 
 # An added fighter's saved customizations (title/customize_store.h): the port's own file per fighter code.
 add_executable(customize_store_test customize_store_test.cpp)

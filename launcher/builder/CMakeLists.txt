@@ -20,11 +20,33 @@
 # kit/native/*           the importer's C parts (ttt2char/native.py)
 #
 # The same layout is installed to <prefix>/lib/ttt2/kit.
+#
+# With TTT2_LINUX_KIT (tools/linux/kit.sh) this is the AppImage's: made with the
+# compiler that lies in kit/toolchain (tools/linux/toolchain.sh), which kit.ini
+# names, and every library in kit/lib but glibc and the Vulkan loader, so that
+# the player's PC needs neither a compiler nor those libraries. The launcher's
+# own build then takes that kit as it is: TTT2_READY_KIT.
 
-set(TTT2_LAUNCHER_VERSION 0.10.2)
+set(TTT2_LAUNCHER_VERSION 0.11.0)
 set(TTT2_LAUNCHER_VERSION ${TTT2_LAUNCHER_VERSION} PARENT_SCOPE)
 set(TTT2_KIT_DIR ${CMAKE_BINARY_DIR}/launcher/kit)
 set(TTT2_KIT_DIR ${TTT2_KIT_DIR} PARENT_SCOPE)
+
+# A kit made before (tools/linux/kit.sh): installed as it is.
+set(TTT2_READY_KIT "" CACHE PATH "The kit to install in place of one made here (tools/linux/kit.sh's)")
+if(TTT2_READY_KIT AND NOT TTT2_LINUX_KIT)
+    if(NOT EXISTS ${TTT2_READY_KIT}/kit.ini OR NOT EXISTS ${TTT2_READY_KIT}/bin/ttt2-build)
+        message(FATAL_ERROR "TTT2_READY_KIT: ${TTT2_READY_KIT} is no kit (tools/linux/kit.sh makes one)")
+    endif()
+    file(STRINGS ${TTT2_READY_KIT}/VERSION TTT2_KIT_VERSION LIMIT_COUNT 1)
+    if(NOT TTT2_KIT_VERSION MATCHES "^([0-9.]+)(-([0-9a-f]+))?$" OR NOT CMAKE_MATCH_1 STREQUAL TTT2_LAUNCHER_VERSION)
+        message(FATAL_ERROR "TTT2_READY_KIT: ${TTT2_READY_KIT} is ${TTT2_KIT_VERSION}, not ${TTT2_LAUNCHER_VERSION}'s")
+    endif()
+    set(TTT2_LAUNCHER_COMMIT ${CMAKE_MATCH_3} PARENT_SCOPE)
+    set(TTT2_KIT_DIR ${TTT2_READY_KIT} PARENT_SCOPE)
+    install(DIRECTORY ${TTT2_READY_KIT}/ DESTINATION lib/ttt2/kit USE_SOURCE_PERMISSIONS)
+    return()
+endif()
 
 # The player's compiler links the kit's objects into a position-independent
 # executable, so they must be position-independent too. Every current
@@ -97,10 +119,20 @@ function(ttt2_link_closure item)
         set_property(GLOBAL APPEND PROPERTY TTT2_KIT_SEEN ${item})
         get_target_property(type ${item} TYPE)
         get_target_property(imported ${item} IMPORTED)
-        if(type STREQUAL "STATIC_LIBRARY")
+        if(type STREQUAL "STATIC_LIBRARY" AND imported AND TTT2_LINUX_KIT)
+            # (one that kit.sh built, by its file)
+            get_target_property(location ${item} LOCATION)
+            set_property(GLOBAL APPEND PROPERTY TTT2_KIT_ARCHIVES ${location})
+        elseif(type STREQUAL "STATIC_LIBRARY")
             set_property(GLOBAL APPEND PROPERTY TTT2_KIT_ARCHIVES ${item})
         elseif(imported AND type MATCHES "SHARED_LIBRARY|UNKNOWN_LIBRARY")
-            set_property(GLOBAL APPEND PROPERTY TTT2_KIT_LIBRARIES "$<TARGET_FILE:${item}>")
+            if(TTT2_LINUX_KIT)
+                # (a file: an archive, or the Vulkan loader)
+                get_target_property(location ${item} LOCATION)
+                ttt2_link_closure(${location})
+            else()
+                set_property(GLOBAL APPEND PROPERTY TTT2_KIT_LIBRARIES "$<TARGET_FILE:${item}>")
+            endif()
         elseif(NOT type MATCHES "INTERFACE_LIBRARY|OBJECT_LIBRARY")
             message(FATAL_ERROR "the launcher's kit cannot link ${item} (${type})")
         endif()
@@ -112,12 +144,17 @@ function(ttt2_link_closure item)
         endforeach()
     elseif(item MATCHES "\\$<|::")
         message(FATAL_ERROR "the launcher's kit cannot link ${item}")
+    elseif(IS_ABSOLUTE ${item} AND item MATCHES "\\.a$" AND TTT2_LINUX_KIT)
+        set_property(GLOBAL APPEND PROPERTY TTT2_KIT_ARCHIVES ${item})
     elseif(IS_ABSOLUTE ${item} AND item MATCHES "\\.a$")
         message(FATAL_ERROR "the launcher's kit cannot link the system's archive ${item}")
     elseif(IS_ABSOLUTE ${item})
         set_property(GLOBAL APPEND PROPERTY TTT2_KIT_LIBRARIES ${item})
-    else()
+    elseif(item MATCHES "^-")
         set_property(GLOBAL APPEND PROPERTY TTT2_KIT_FLAGS ${item})
+    else()
+        # (a library by its name: SDL's "m")
+        set_property(GLOBAL APPEND PROPERTY TTT2_KIT_FLAGS -l${item})
     endif()
 endfunction()
 ttt2_link_closure(cafe_runtime)
@@ -137,10 +174,18 @@ set_target_properties(ttt2_kit_runtime PROPERTIES
 set(kit_files)
 set(kit_archives libttt2_runtime.a)
 set(kit_archive_files ${TTT2_KIT_DIR}/lib/libttt2_runtime.a)
+list(REMOVE_DUPLICATES archive_targets)
 foreach(target IN LISTS archive_targets)
-    set(name ${CMAKE_STATIC_LIBRARY_PREFIX}${target}${CMAKE_STATIC_LIBRARY_SUFFIX})
+    if(IS_ABSOLUTE ${target})
+        # (TTT2_LINUX_KIT: a library kit.sh built)
+        set(archive ${target})
+        get_filename_component(name ${target} NAME)
+    else()
+        set(archive $<TARGET_FILE:${target}>)
+        set(name ${CMAKE_STATIC_LIBRARY_PREFIX}${target}${CMAKE_STATIC_LIBRARY_SUFFIX})
+    endif()
     add_custom_command(OUTPUT ${TTT2_KIT_DIR}/lib/${name}
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${target}> ${TTT2_KIT_DIR}/lib/${name}
+        COMMAND ${CMAKE_COMMAND} -E copy ${archive} ${TTT2_KIT_DIR}/lib/${name}
         DEPENDS ${target} VERBATIM)
     list(APPEND kit_files ${TTT2_KIT_DIR}/lib/${name})
     list(APPEND kit_archives ${name})
@@ -196,16 +241,28 @@ endif()
 # links it with the kit into kit_check (not part of the kit) to prove the
 # kit's lines before they are written.
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/kit_libraries.txt CONTENT "$<JOIN:${libraries},\n>\n")
+set(own_compiler)
+if(TTT2_LINUX_KIT)
+    # The compiler goes into the kit first: kit.ini is proved with it there.
+    file(GLOB_RECURSE toolchain_files CONFIGURE_DEPENDS ${TTT2_KIT_TOOLCHAIN}/bin/* ${TTT2_KIT_TOOLCHAIN}/lib/*.a)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/toolchain.stamp
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${TTT2_KIT_DIR}/toolchain
+        COMMAND cp -a ${TTT2_KIT_TOOLCHAIN} ${TTT2_KIT_DIR}/toolchain
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/toolchain.stamp
+        DEPENDS ${toolchain_files} VERBATIM)
+    list(APPEND kit_files ${CMAKE_CURRENT_BINARY_DIR}/toolchain.stamp)
+    set(own_compiler -DTOOLCHAIN=${TTT2_KIT_DIR}/toolchain -DTRIPLE=${CMAKE_SYSTEM_PROCESSOR}-unknown-linux-gnu)
+endif()
 add_custom_command(OUTPUT ${TTT2_KIT_DIR}/kit.ini ${TTT2_KIT_DIR}/lib/generated_stub.o
     COMMAND ${CMAKE_COMMAND} -DKIT_INI=${TTT2_KIT_DIR}/kit.ini -DVERSION=${TTT2_KIT_VERSION}
         "-DCOMPILE=${TTT2_GENERATED_OPTIONS}" "-DORDERED=${ordered}" "-DORDERED_LDAPR=${ordered_ldapr}" "-DARCHIVES=${kit_archives}" "-DFLAGS=${link_flags}"
         -DLIBRARIES=${CMAKE_CURRENT_BINARY_DIR}/kit_libraries.txt -DREADELF=${readelf}
         -DCXX=${CMAKE_CXX_COMPILER} -DSTUB_SOURCE=${stub_source} -DSTUB_OBJECT=${TTT2_KIT_DIR}/lib/generated_stub.o
         -DCHECK=${CMAKE_CURRENT_BINARY_DIR}/kit_check -DRECOMP=${TTT2_KIT_DIR}/bin/cafe-recomp
-        -P ${CMAKE_CURRENT_SOURCE_DIR}/kit_ini.cmake
+        ${own_compiler} -P ${CMAKE_CURRENT_SOURCE_DIR}/kit_ini.cmake
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kit_ini.cmake ${CMAKE_CURRENT_BINARY_DIR}/kit_libraries.txt
         ${TTT2_KIT_DIR}/VERSION ${stub_source} ${kit_headers} ttt2_kit_runtime ${kit_archive_files}
-        ${TTT2_KIT_DIR}/bin/cafe-recomp VERBATIM)
+        ${TTT2_KIT_DIR}/bin/cafe-recomp ${kit_files} VERBATIM)
 list(APPEND kit_files ${TTT2_KIT_DIR}/kit.ini ${TTT2_KIT_DIR}/lib/generated_stub.o)
 
 # Players need no MinGW: the helpers the character importer runs inside
@@ -285,6 +342,9 @@ set_target_properties(ttt2-build PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TTT2_KIT_
 add_custom_target(ttt2_kit ALL DEPENDS ${kit_files} ttt2_kit_runtime ttt2-build ${native_targets})
 
 install(DIRECTORY ${TTT2_KIT_DIR}/ DESTINATION lib/ttt2/kit USE_SOURCE_PERMISSIONS)
+if(TTT2_LINUX_KIT)
+    return() # (its tests: tools/linux/kit.sh)
+endif()
 
 add_test(NAME ttt2_build_check_test COMMAND ttt2-build check ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt)
 set_tests_properties(ttt2_build_check_test PROPERTIES PASS_REGULAR_EXPRESSION "@error ")

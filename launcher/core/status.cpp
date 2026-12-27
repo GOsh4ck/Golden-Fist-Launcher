@@ -27,6 +27,7 @@ std::optional<ImporterStatus> parse_status(std::string_view text, std::string* e
     s.packages_size = static_cast<uint64_t>(packages["size"].number(0));
     s.gamescope = d["tools"]["gamescope"].string();
     s.pactl = d["tools"]["pactl"].string();
+    s.xwayland_missing = d["tools"]["xwayland_missing"].boolean();
     s.helper = d["tools"]["helper"].string();
     s.tekken8_helper = d["tools"]["tekken8_helper"].string();
     s.cc = d["tools"]["cc"].string();

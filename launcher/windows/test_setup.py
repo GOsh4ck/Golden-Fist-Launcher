@@ -131,6 +131,238 @@ class ImporterTools(unittest.TestCase):
         with mock.patch('subprocess.run',side_effect=subprocess.TimeoutExpired('python',120)):
             self.assertFalse(importer_ready(self.settings))
 
+class Fsr4Files(unittest.TestCase):
+    """Set Up Game and Update get AMD's FSR 4 files (its signed Vulkan loader and upscaler, with AMD's licence) into
+    the data folder's fsr4, where the game looks for them, each pinned and checked; one that cannot be downloaded is
+    said and the setup goes on (the game uses FSR 3)."""
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name);(self.root/'tools').mkdir();(self.root/'served').mkdir()
+        self.files={}
+        for name,data in (('amd_fidelityfx_loader_vk.dll',b'loader'),('amd_fidelityfx_upscaler_vk.dll',b'upscaler'),
+                          ('license.md',b'licence')):
+            (self.root/'served'/name).write_bytes(data)
+            self.files[name]=dict(url=(self.root/'served'/name).as_uri(),sha256=hashlib.sha256(data).hexdigest())
+        lock=json.loads((Path(__file__).resolve().parents[2]/'tools/windows-bootstrap.lock.json').read_text())
+        lock['fsr4']=self.files
+        (self.root/'tools/windows-bootstrap.lock.json').write_text(json.dumps(lock))
+        self.settings=Settings(self.root/'build-windows-tools',self.root/'config.json',self.root)
+        self.settings.values['data']=str(self.root/'data/TTT2Ultimate')
+        self.folder=self.root/'data/TTT2Ultimate/fsr4'
+    def test_the_repository_pins_amds_files_at_the_sdk_tag(self):
+        lock=json.loads((Path(__file__).resolve().parents[2]/'tools/windows-bootstrap.lock.json').read_text())
+        self.assertEqual(sorted(lock['fsr4']),['amd_fidelityfx_loader_vk.dll','amd_fidelityfx_upscaler_vk.dll',
+                                               'license.md'])
+        tag='https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/'
+        for name,asset in lock['fsr4'].items():
+            self.assertTrue(asset['url'].startswith(tag) and asset['url'].endswith('/'+name),asset['url'])
+            self.assertRegex(asset['sha256'],'^[0-9a-f]{64}$')
+        # (the game checks the same two digests before it loads AMD's loader: runtime/src/gpu/vulkan/upscale_provider)
+        self.assertEqual(lock['fsr4']['amd_fidelityfx_loader_vk.dll']['sha256'],
+                         '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9')
+        self.assertEqual(lock['fsr4']['amd_fidelityfx_upscaler_vk.dll']['sha256'],
+                         '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7')
+    def test_they_are_got_into_the_data_folder(self):
+        from setup_game import ensure_fsr4, fsr4_folder
+        self.assertEqual(fsr4_folder(self.settings),self.folder)
+        with mock.patch('builtins.print') as said:
+            self.assertTrue(ensure_fsr4(self.settings,None))
+        for name in self.files:
+            self.assertEqual((self.folder/name).read_bytes(),(self.root/'served'/name).read_bytes())
+        self.assertIn("@step tools Getting AMD's FSR 4 files",[c.args[0] for c in said.call_args_list])
+        # Got already: nothing downloaded, no step.
+        with mock.patch('urllib.request.urlopen',side_effect=AssertionError('downloaded again')), \
+             mock.patch('builtins.print') as said:
+            self.assertTrue(ensure_fsr4(self.settings,None))
+        said.assert_not_called()
+    def test_one_not_the_pinned_one_is_got_again(self):
+        from setup_game import ensure_fsr4
+        with mock.patch('builtins.print'):ensure_fsr4(self.settings,None)
+        (self.folder/'amd_fidelityfx_upscaler_vk.dll').write_bytes(b'someone else\'s')
+        with mock.patch('builtins.print'):self.assertTrue(ensure_fsr4(self.settings,None))
+        self.assertEqual((self.folder/'amd_fidelityfx_upscaler_vk.dll').read_bytes(),b'upscaler')
+    def test_a_download_that_fails_is_said_and_the_setup_goes_on(self):
+        from setup_game import ensure_fsr4
+        (self.root/'served/amd_fidelityfx_upscaler_vk.dll').unlink()
+        with mock.patch('builtins.print') as said:
+            self.assertFalse(ensure_fsr4(self.settings,None))
+        lines=[c.args[0] for c in said.call_args_list]
+        self.assertTrue(any(l.startswith('amd_fidelityfx_upscaler_vk.dll cannot be downloaded: ') and
+                            l.endswith('The game uses FSR 3 in place of FSR 4 until an Update gets it.') for l in lines),
+                        lines)
+        self.assertFalse((self.folder/'amd_fidelityfx_upscaler_vk.dll').exists())
+    def test_set_up_game_and_update_get_them(self):
+        import setup_game
+        for task in (setup_game.setup,setup_game.upgrade):
+            settings=mock.Mock();settings.root=self.root;settings.build=self.root/'build-windows-tools'
+            settings.values={'source':str(self.root),'title':'','install':str(self.root/'install')}
+            settings.installer_command.return_value=['installer']
+            with mock.patch('setup_game.validate_setup_paths'), mock.patch('setup_game.ensure_tools') as tools, \
+                 mock.patch('setup_game.vulkan_check'), mock.patch('setup_game.ensure_fsr4') as fsr4, mock.patch('setup_game.prepare_rpx'), \
+                 mock.patch('builtins.print'):
+                task(settings,mock.Mock())
+            tools.assert_called_once();fsr4.assert_called_once_with(settings)
+
+class VulkanCheck(unittest.TestCase):
+    """Set Up Game says before its build that the PC has no Vulkan, or a driver without the 1.3 the game needs
+    (vulkan_check.py); a PC whose drivers do not answer is built for all the same."""
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.system=Path(temp.name)
+    def check(self,*devices):
+        import vulkan_check
+        (self.system/'vulkan-1.dll').touch()
+        with mock.patch('vulkan_check.devices',return_value=[list(d) for d in devices]):vulkan_check.check(self.system)
+    def test_without_vulkan_it_says_so(self):
+        import vulkan_check
+        with mock.patch('vulkan_check.devices') as devices, self.assertRaisesRegex(ValueError,'has no Vulkan'):
+            vulkan_check.check(self.system)
+        devices.assert_not_called()
+        # The loader alone, left from an earlier card: no driver on the PC has Vulkan.
+        (self.system/'vulkan-1.dll').touch()
+        with mock.patch('vulkan_check.devices',return_value=None), self.assertRaisesRegex(ValueError,'has no Vulkan'):
+            vulkan_check.check(self.system)
+    def test_an_old_driver_is_named(self):
+        with self.assertRaisesRegex(ValueError,'driver of Card B has Vulkan 1.2, and the game needs Vulkan 1.3'):
+            self.check(('Card A',1,1),('Card B',1,2))
+    def test_one_driver_with_it_or_no_answer_is_enough(self):
+        self.check(('Old card',1,2),('New card',1,3))
+        self.check(('New card',1,4))
+        self.check()
+    def test_drivers_are_asked_in_a_process_of_their_own(self):
+        import vulkan_check
+        answers=((mock.Mock(stdout=b'[["Card", 1, 2]]\n'),[['Card',1,2]]),(mock.Mock(stdout=b''),[]),(mock.Mock(stdout=b'null\n'),None),
+                 (subprocess.TimeoutExpired('python',60),[]),(OSError(),[]))
+        for answer,expected in answers:
+            with mock.patch('subprocess.run',side_effect=[answer]) as run:self.assertEqual(vulkan_check.devices(),expected)
+            self.assertEqual(run.call_args.args[0],[sys.executable,str(Path(vulkan_check.__file__).resolve())])
+    def test_the_versions_are_read_as_vulkan_gives_them(self):
+        import ctypes, vulkan_check
+        cards=((b'Card A',1<<22|2<<12|175),(b'Card B',1<<22|3<<12|280))
+        class Loader:
+            def vkCreateInstance(self,info,allocator,instance):instance._obj.value=1;return 0
+            def vkEnumeratePhysicalDevices(self,instance,count,handles):
+                count._obj.value=len(cards)
+                for i in range(len(cards)):handles[i]=i+1
+                return 0
+            def vkGetPhysicalDeviceProperties(self,device,data):
+                name,version=cards[device.value-1]
+                ctypes.memmove(data,version.to_bytes(4,'little')+bytes(16)+name+b'\0',21+len(name))
+            def vkDestroyInstance(self,instance,allocator):pass
+        self.assertEqual(vulkan_check.ask(Loader()),[['Card A',1,2],['Card B',1,3]])
+        with mock.patch.object(Loader,'vkCreateInstance',return_value=-9):self.assertIsNone(vulkan_check.ask(Loader()))
+        with mock.patch.object(Loader,'vkCreateInstance',return_value=-3):self.assertEqual(vulkan_check.ask(Loader()),[])
+    def test_set_up_game_asks_before_it_downloads(self):
+        import setup_game
+        with mock.patch.object(setup_game,'os',mock.Mock(wraps=os)) as system, \
+             mock.patch.object(setup_game,'validate_setup_paths'), mock.patch.object(setup_game,'ensure_tools') as tools, \
+             mock.patch.object(setup_game,'validate_processor',create=True), \
+             mock.patch('vulkan_check.check',side_effect=ValueError('no Vulkan')):
+            system.name='nt'
+            with self.assertRaisesRegex(ValueError,'no Vulkan'):setup_game.build_game(mock.Mock(),mock.Mock())
+        tools.assert_not_called()
+
+class Put(unittest.TestCase):
+    """A file or folder just written goes to its place although a virus scanner keeps it open for a moment."""
+    def test_a_refusal_is_tried_again(self):
+        import setup_game
+        part=mock.Mock();part.replace.side_effect=[PermissionError(),PermissionError(),'there']
+        with mock.patch('time.sleep') as sleep:self.assertEqual(setup_game.put(part,'x'),'there')
+        self.assertEqual(sleep.call_count,2)
+        part=mock.Mock();part.replace.side_effect=PermissionError()
+        with mock.patch('time.sleep'), self.assertRaises(PermissionError):setup_game.put(part,'x')
+
+class Kernel:
+    """kernel32's two answers about the processor."""
+    def __init__(self,registers,avx2):self.registers,self.avx2=registers,avx2
+    def GetEnabledXStateFeatures(self):return self.registers
+    def IsProcessorFeaturePresent(self,feature):return int(self.avx2 and feature==40)
+
+class Processor(unittest.TestCase):
+    """A processor the game is not built for is named before anything is downloaded or built (#185: the build ran to its
+    end and its checks stopped with an illegal instruction)."""
+    def test_what_windows_says(self):
+        from setup_game import processor_lacks
+        self.assertEqual(processor_lacks(Kernel(7,True),26100),'')
+        self.assertEqual(processor_lacks(Kernel(0xe7,True),19045),'')
+        self.assertEqual(processor_lacks(Kernel(7,False),19045),'AVX2')
+        self.assertEqual(processor_lacks(Kernel(3,False),19045),'AVX')
+        self.assertEqual(processor_lacks(Kernel(0,True),26100),'AVX')      # (AVX switched off)
+        # (Windows before 10 2004 has no answer about AVX2: not taken for a no)
+        self.assertEqual(processor_lacks(Kernel(7,False),17763),'')
+    def test_this_pc(self):
+        # (none where Windows is not asked; the PCs of the checks can run the game)
+        from setup_game import processor_lacks, validate_processor
+        self.assertEqual(processor_lacks(),'')
+        validate_processor()
+    def test_every_build_is_refused_before_it_starts(self):
+        import setup_game
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup);root=Path(temp.name)
+        for task in (setup_game.setup,setup_game.upgrade,setup_game.build_game):
+            settings=mock.Mock();settings.root=root;settings.build=root/'build-windows-tools'
+            settings.values={'source':str(root),'title':'','install':str(root/'install'),'tools':''}
+            run=mock.Mock()
+            with mock.patch('setup_game.processor_lacks',return_value='AVX2'), mock.patch('setup_game.download') as got, \
+                 mock.patch('builtins.print'), self.assertRaises(ValueError) as refused:
+                task(settings,run)
+            self.assertEqual(str(refused.exception),
+                             'Processor: Lacks AVX2: the game program needs an x86-64-v3 processor (Intel Haswell, AMD '
+                             'Excavator or newer). If this PC has one, a virtual machine or a setting hides what it can '
+                             'do.')
+            run.assert_not_called();got.assert_not_called()
+        self.assertEqual(list(root.iterdir()),[])
+
+class Dlss5(unittest.TestCase):
+    """Settings > Display's Get Neural Rendering: the tools and libraries Set Up Game prepared, or that they are missing; the
+    player's DLL and the data folder handed on, what refuses it said (ttt2char/dlss5.py has the rest:
+    tools/characters/tests/test_dlss5.py)."""
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name);(self.root/'tools').mkdir()
+        repository=Path(__file__).resolve().parents[2]
+        (self.root/'tools/windows-bootstrap.lock.json').write_bytes((repository/'tools/windows-bootstrap.lock.json').read_bytes())
+        self.settings=Settings(self.root/'build-windows-tools',self.root/'config.json',self.root)
+        self.settings.values['data']=str(self.root/'data/TTT2Ultimate')
+        self.settings.values['tools']=''
+        path=mock.patch.object(sys,'path',[str(repository/'tools/characters')]+sys.path);path.start();self.addCleanup(path.stop)
+    def prepare(self):
+        import setup_game
+        compiler='local/windows-tools/'+setup_game.manifest(self.settings)['compiler']['folder']+'/bin/clang++.exe'
+        for name in (compiler,'local/windows-tools/python/cmake/data/bin/cmake.exe',
+                     'local/windows-tools/python/bin/ninja.exe','third_party/windows/libvulkan-1.dll.a',
+                     'third_party/Vulkan-Headers/include/vulkan/vulkan.h',setup_game.GLSLANG_SOURCE+'/CMakeLists.txt'):
+            (self.root/name).parent.mkdir(parents=True,exist_ok=True);(self.root/name).touch()
+    def test_without_set_up_games_tools_it_says_so(self):
+        import setup_game
+        with mock.patch.object(setup_game,'validate_build_paths'), self.assertRaisesRegex(ValueError,'Set Up Game'):
+            setup_game.get_dlss5(self.settings,'x.dll')
+        self.prepare();(self.root/'third_party/windows/libvulkan-1.dll.a').unlink()
+        with self.assertRaisesRegex(ValueError,'not complete here'):setup_game.dlss5_kit(self.settings)
+    def test_the_worker_hands_the_dll_and_the_tools_on(self):
+        import setup_game
+        from backend import worker
+        from ttt2char import InputError, dlss5
+        self.prepare()
+        with mock.patch.object(setup_game,'validate_build_paths'), mock.patch.object(dlss5,'get') as get, \
+             mock.patch.dict('os.environ',{'TTT2_DLSS5_DIR':''}):
+            worker(self.settings,'dlss5',[],file='C:/x/nvngx_dlssnr.dll')
+            self.assertEqual(get.call_args.args,('C:/x/nvngx_dlssnr.dll',str(self.root/'data/TTT2Ultimate/dlss5'),
+                                                 str(self.root/'local/dlss5')))
+            kit=get.call_args.kwargs['kit']
+            worker(self.settings,'dlss5',[])                  # (an update of the plugin: no DLL)
+            self.assertIsNone(get.call_args.args[0])
+            get.side_effect=InputError('worded for the player')
+            with self.assertRaisesRegex(ValueError,'worded for the player'):worker(self.settings,'dlss5',[])
+        # glslang is built from the source Set Up Game has, once asked for.
+        builder=mock.Mock()
+        def built(kit,source,build,options,target):
+            (Path(build)/'StandAlone').mkdir(parents=True);(Path(build)/'StandAlone/glslang.exe').touch()
+            self.assertEqual((Path(source),target),(self.root/setup_game.GLSLANG_SOURCE,'glslang-standalone'))
+            self.assertIn('-DCMAKE_EXE_LINKER_FLAGS=-static',options)
+            self.assertIn('-DPython3_EXECUTABLE='+Path(sys.executable).as_posix(),options)
+        builder.cmake.side_effect=built
+        self.assertEqual(Path(kit.glslang(str(self.root/'work'),builder)),self.root/'work/glslang/StandAlone/glslang.exe')
+
 class Progress(unittest.TestCase):
     """The audit's F9: getting the C compiler (~100 MB, then thousands of files) said only its step, so the launcher's
     bar stood still for minutes. Every download and unpacking says how far it is in bytes (@progress <done>

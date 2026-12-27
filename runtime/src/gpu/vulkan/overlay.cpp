@@ -518,7 +518,7 @@ void Renderer::overlay_box(const Image& target, float box[4]) const {
     const float sx = static_cast<float>(target.width) / static_cast<float>(picture_w_);
     const float sy = static_cast<float>(target.height) / static_cast<float>(picture_h_);
     box[0] = static_cast<float>(box_x_) * sx, box[1] = static_cast<float>(box_y_) * sy;
-    box[2] = static_cast<float>(scaled(1280, scale_)) * sx, box[3] = static_cast<float>(scaled(720, scale_)) * sy;
+    box[2] = static_cast<float>(box_w_) * sx, box[3] = static_cast<float>(box_h_) * sy;
     if (box_x_ == 0 && box_y_ == 0) box[0] = box[1] = 0, box[2] = static_cast<float>(target.width), box[3] = static_cast<float>(target.height);
 }
 
@@ -550,6 +550,7 @@ void Renderer::draw_overlay(const Image& target) {
         if (state.scene) draw_overlay_solids(target, state.scene.get(), w.view_projection, w.rect, box);
     }
     draw_overlay_quads(target, overlay_pointer_atlas_, state.pointer_atlas, state.pointer_quads, box);
+    draw_overlay_quads(target, overlay_panel_atlas_, state.panel_atlas, state.panel_quads, box, true);
 }
 
 void Renderer::draw_overlay_quads(const Image& target, OverlayAtlas& cached,

@@ -23,6 +23,9 @@ source](BUILDING.md#building-the-launcher).
   - [Test builds](#test-builds)
   - [Starting from a downloaded project ZIP](#starting-from-a-downloaded-project-zip)
   - [The first setup](#the-first-setup)
+  - [AMD's FSR 4 files](#amds-fsr-4-files)
+  - [FSR 4 on Linux: Get FSR 4](#fsr-4-on-linux-get-fsr-4)
+  - [Neural Rendering (DLSS 5)](#neural-rendering-dlss-5)
   - [The launcher Set Up Game builds](#the-launcher-set-up-game-builds)
   - [Windows' own parts](#windows-own-parts)
   - [Folders and logs](#folders-and-logs)
@@ -39,8 +42,9 @@ mouse or a controller, on three screens: **Home**, **Fighters** and **Settings**
 
 Nothing of the game is in the launcher: the game program is built on your PC
 by the launcher's kit (`build/launcher/kit`: `ttt2-build`, `cafe-recomp` and
-the runtime) with your C++ compiler, in a few minutes. On Android the app carries
-the kit and its own compiler, and builds the game on the phone (up to an hour).
+the runtime), in a few minutes. The AppImage's kit has its own compiler; one you
+build yourself uses your PC's. On Android the app carries the kit and its own
+compiler too, and builds the game on the phone (up to an hour).
 
 ### By touch
 
@@ -71,7 +75,7 @@ the program's) and the added fighters up to date, one after another; Play stays 
 the game is of an older version than the launcher. While the game runs, however it was started, Play, UPDATE and
 Uninstall wait for it to end. What the game writes when Play starts it goes
 to `~/.cache/ttt2/game.log` (of its last start); when it stops with an error,
-its last lines are shown on Home: attach that file to a report.
+its last lines are shown on Home, below the game's name: attach that file to a report.
 
 ### Settings
 
@@ -84,10 +88,57 @@ its last lines are shown on Home: attach that file to a report.
   whether fighters wait the Wii U version's two frames before acting on a button (Input delay), and whether buttons
   are drawn over the game to play by touch (On-screen gamepad: Automatic, Always or Off;
   [Playing](PLAYING.md#on-screen-gamepad)).
-- **Display**: whether the game starts fullscreen, the resolution it draws at, whether its picture fills a screen
-  that is not 16:9 (Picture), its 120 frames per second, how much detail the fighters you added are drawn with
-  (Added fighters' detail: Full or Reduced), and whether its shaders are compiled in the background and prepared
-  before it starts.
+- **Display**: whether the game starts fullscreen, the resolution it draws at (on a computer from 640 × 360 up to 5120
+  × 2880), whether an upscaler makes the picture larger (Upscaling: Off, FSR 3 or FSR 4; on ARM64 Linux Off,
+  Snapdragon GSR 1 or FSR 3; on a phone Off or Snapdragon GSR 1) and to what size (Upscale to) and how sharp
+  (Sharpening), whether rays light the fights (Ray tracing: Off, Low or High; off), Neural Rendering (DLSS 5; off; for RDNA 4 cards, the AMD Radeon RX 9000 series), whether its picture
+  fills a screen that is not 16:9 (Picture), how many frames a second it shows (Frame rate) and how the extra ones are made (Extra frames), how much detail the fighters you added are drawn with
+  (Added fighters' detail: Full or Reduced), whether Arctic Dream has its deep snow (Deep snow), and whether its
+  shaders are compiled in the background and prepared before it starts. On a phone, Graphics chooses the resolution
+  and 120 fps together (Low, Medium or High), only High turns the deep snow on; Upscaling and Ray tracing are choices of
+  their own, which no Graphics changes.
+- **Upscaling**: the game draws at Resolution's size and the upscaler makes the picture at Upscale to's size, which is
+  also the window's. Upscale to offers Automatic (the display's size) and only the sizes at least as large as
+  Resolution; while Upscaling is Off it is greyed and says so. Raising Resolution past it moves it up in the same
+  change, with a note. With upscaling on, Resolution's Automatic draws at half of the target (960 × 540 for 1920 ×
+  1080). Sharpening is FSR's own: Off, 25 %, 50 % (the default), 75 % or 100 %; with Snapdragon GSR 1 it is greyed and
+  says so. The higher frame rates work with it: each drawn extra frame is upscaled too, so at 120 fps upscaling costs
+  the graphics card twice as much. FSR 3 works on any graphics card. FSR 4 is offered on x86-64 computers; it needs an
+  AMD Radeon RX 9000 or 7000 (RX 6000 too) and AMD's own files, [which Set Up Game and Update download on
+  Windows](#amds-fsr-4-files) and [Get FSR 4 gets on Linux](#fsr-4-on-linux-get-fsr-4); on any other card, or without
+  them, the game uses FSR 3 and its log says why. Snapdragon GSR 1 (Qualcomm's) is offered on ARM64 Linux and on
+  phones; it works on any graphics chip and costs little: it sharpens the edges of one picture, where FSR gathers
+  detail over several and takes far longer. On a phone, Automatic is the screen's size, 1920 × 1080 at most.
+- **Frame rate**: 60 (the default on a computer), 120, 180 or 240 fps; on a phone 60 or 120. The game itself always
+  runs at 60; above that it shows extra frames between its own. 120 needs a display of 100 Hz or more, 180 one of 150 Hz
+  and 240 one of 200 Hz: on a slower one the game shows the highest of the lower rates that fits, and the row says what
+  that is. A display slower than the rate (180 fps at 165 Hz) cannot show every picture, which the row says too. A
+  settings file from before 0.11.0 keeps its choice: its 120 fps on reads as 120, off as 60.
+- **Extra frames** on a computer: how the frames between the game's own are made. Drawn, the default, draws the stage
+  again for each of them: the sharpest picture and a smooth camera and stage, but the fighters themselves stay at 60
+  steps a second, and it costs performance: more work for the graphics card and the processor the higher the frame rate.
+  Generated makes them from the finished pictures with AMD's FSR 3 frame generation, whatever Upscaling is set to: the fighters move smoothly too, but
+  the picture is softer, and fast limbs, hits and effects can show ghosts. It spares the processor. On the graphics card
+  measured (a Radeon RX 9060 XT) it costs less than drawing at 240 fps with upscaling, more at 120 fps without it, about
+  the same at 120 fps with FSR 4; on integrated graphics it costs far more. At 60 fps the row is greyed and says so; on
+  a graphics card that is too slow for it or lacks what it needs, the game draws the frames and
+  its log says why.
+- <a id="ray-tracing"></a>**Ray tracing** on an x86-64 computer whose graphics card has it, and as an experiment [on
+  phones](#ray-tracing-on-a-phone) whose graphics chip has it: rays from the lamps, fires
+  and sky each stage shows light the fight, in place of the game's own light, with real shadows and with colours that
+  reach the fighters. Every stage has it, and so have the characters' intros, where the wall of lights behind them shines on them; menus keep the game's light. It is made while the fight loads: the VS screen can stay a little longer for it, 10 seconds at most. Off unless you turn it
+  on; High also traces the light of more lamps and the shade where things meet, Low is a little faster. The launcher asks
+  the installed game whether this PC's card can when Settings opens, and greys the row with the reason where it cannot;
+  a game that cannot after all keeps its own light and says why in its log. It is hard work for the graphics card: with
+  FSR 3, a Radeon RX 9060 XT holds 60 fps at 2560 × 1440 on Linux, so turn Upscaling on with it. It was made and tested
+  on that card: other cards and Windows are untested, and on Windows the row is marked Experimental.
+- **Neural Rendering (DLSS 5)** on an x86-64 computer with an RDNA 4 card (AMD Radeon RX 9000 series): the
+  network of NVIDIA's DLSS 5 reworks the fight's picture; off unless you turn it on. The row is greyed with the reason
+  where the game says this PC cannot run it (another graphics card, a driver that is too old) and until [Get Neural
+  Rendering](#neural-rendering-dlss-5), the row under it, has made its files. It is a community project's work and not
+  AMD's or NVIDIA's, needs your own `nvngx_dlssnr.dll`, and is experimental on Windows, which its row says there. With it
+  the game draws 60 pictures a second; above that, extra frames must be Generated: while they are Drawn the game stays at
+  60, which the rows say.
 - **Keyboard**: the game's keys ([Playing](PLAYING.md#keyboard)).
 - **Launcher**: the launcher's own language ([Languages](#languages)), sounds, motion, button prompts and text size.
 
@@ -148,20 +199,30 @@ has not been tried there yet.
 
 ### What it needs
 
-Building the game program needs Clang (or
-GCC 15+) and the SDL 3, shaderc, Vulkan, OpenSSL 3, zstd and zlib libraries
-(not their development files); the launcher checks the processor, the
-compiler and free space first and shows the command that installs what is
-missing. On image-based systems, whose package manager cannot add to the
-system (SteamOS, Fedora Atomic and Bazzite, openSUSE MicroOS and Aeon,
-NixOS), it says instead that the compiler and the importer's tools must come
-from a toolbox or distrobox container, or from the system's own way of
-adding software. `build/launcher/kit/bin/ttt2-build install GAME FOLDER`
-does the same in a terminal; `ttt2-build check` alone only checks that this
-PC can build the game program (the compiler, the libraries, and that the
-program links with them and starts).
+The AppImage (and the `.tar.gz`) brings what builds the game program: Clang and
+LLD, the C and C++ libraries' development files, and SDL 3, shaderc, OpenSSL,
+zstd and zlib, which are linked into the game. Your PC needs no compiler and
+none of those libraries, only the Vulkan loader and driver that every game
+needs; so it works on image-based systems too, whose package manager cannot
+add to the system (SteamOS, Fedora Atomic and Bazzite, openSUSE MicroOS and
+Aeon). The launcher checks the processor and free space first. That compiler
+is used on every system, so that every player's game is built by the one it is
+tested with; to use another (Clang, or GCC 15 or newer), start the launcher
+with `TTT2_COMPILER` naming it: it compiles, and the launcher's links.
+`usr/lib/ttt2/kit/bin/ttt2-build install GAME FOLDER`, in the unpacked
+`.tar.gz`, does the same in a terminal; `ttt2-build check` alone only checks
+that this PC can build the game program. A game that is up to date is offered
+no update: to build it again with another compiler, or with the launcher's own
+again, delete the file `.ttt2-build` in the game's folder, and Home shows
+**UPDATE**.
 
-On a 64-bit ARM PC it does the same with that PC's Clang or GCC, and the game
+A launcher you build yourself has a kit for your own PC's Clang (or GCC 15+)
+and SDL 3, shaderc, Vulkan, OpenSSL 3, zstd and zlib libraries; it shows the
+command that installs what is missing. **Get FSR 4** and **Get Neural
+Rendering** still build their parts with your PC's own CMake and compiler: on
+an image-based system those must come from a toolbox or distrobox container.
+
+On a 64-bit ARM PC it does the same, and the game
 program it builds is an ARM64 one. The game relies on x86-64's memory order:
 the order in which its threads see each other's data. Where the kernel can
 switch that on for a program (Asahi Linux on Apple silicon), the game program
@@ -176,9 +237,15 @@ glibc 2.39 and GCC 14's libstdc++ or newer (Ubuntu 24.04, Debian 13, Fedora
 (`Golden_Fist_Launcher-x86_64.AppImage`) and one for 64-bit ARM
 (`Golden_Fist_Launcher-aarch64.AppImage`), each for any processor of its kind;
 each updates itself to the same one of a newer release. It opens the display's
-and sound's libraries when it starts. The
-game program it builds needs SDL 3.2 or newer from the system, which
-Ubuntu 24.04 does not have yet. How the AppImage is made: [Building from source](BUILDING.md#the-appimage).
+and sound's libraries when it starts, and so does the game program it builds,
+which needs no more than glibc and the Vulkan loader. How the AppImage is made: [Building from source](BUILDING.md#the-appimage).
+
+What adding fighters runs is in it too, for systems where nothing can be installed (SteamOS, Bazzite, Fedora
+Silverblue): Python with numpy and Pillow, and gamescope, which runs Tekken 7 and Tekken 8 hidden. Your own gamescope
+and `pactl` are used first where you have them; without `pactl` the launcher makes the silent sound output itself,
+through the system's `libpulse.so.0`. The gamescope in the AppImage needs three things of the system: Xwayland (when
+it is missing, the Fighters screen says so), the graphics card's Vulkan driver and Vulkan's loader. The Python in it
+reads none of your own Python packages or settings; to use another one, start the launcher with `TTT2_PYTHON` naming it.
 
 ### Updates
 
@@ -294,13 +361,105 @@ For Windows 10/11, x64, without the release `.exe`:
 
 ### The first setup
 
-The first setup needs internet, a Vulkan-capable graphics driver, an x86-64-v3
-CPU and substantial free disk space for the tools, generated build and game.
+The first setup needs internet, a graphics driver with Vulkan 1.3 (it says so
+before building when this PC's has none: the newest one from the graphics
+card's maker brings it, except for cards too old for the game), an x86-64-v3 CPU and
+substantial free disk space for the tools, generated build and game.
+On a processor that lacks part of x86-64-v3 (AVX2, FMA and what came with them:
+Intel's before Haswell, AMD's before Excavator) the launcher names what is
+missing before it downloads or builds anything. A newer processor can look so
+too: in a virtual machine that does not pass its features on, or with AVX
+switched off in Windows or the PC's firmware settings.
 It can take a while; keep the extracted project folder for future updates.
 Downloads are private to ignored `local/` folders. Python, LLVM-MinGW and MinGit
 archives are SHA-256 pinned; Python packages are version pinned. Existing
 project files are reused; the game and its assets are never downloaded.
 Setup logs remain under the selected data folder. The game archive is kept.
+
+### AMD's FSR 4 files
+
+Set Up Game, Update and More > Build also get AMD's FSR 4 files, as AMD
+signed them, from the FidelityFX SDK 2.4.0 on GitHub: `amd_fidelityfx_loader_vk.dll`
+(39 KB) and `amd_fidelityfx_upscaler_vk.dll` (36 MB), with AMD's licence for them
+(`license.md`) beside them, in the data folder's `fsr4`
+(`%LOCALAPPDATA%\TTT2Ultimate\fsr4`). Each is pinned to its SHA-256 in
+`tools/windows-bootstrap.lock.json` (`fsr4`) and checked; one that is there and
+right is not downloaded again. They are never part of this project or a
+release. When they cannot be downloaded, the setup says why and goes on: the
+game uses FSR 3 in place of FSR 4 until a later Update gets them. The game
+loads them only when Settings > Display > Upscaling is FSR 4. There is nothing
+more to do for it on Windows, so Settings has no Get or Remove row for FSR 4 there.
+
+### FSR 4 on Linux: Get FSR 4
+
+AMD makes FSR 4 for Vulkan only for Windows (the two DLLs above). On x86-64
+Linux the game runs them through [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux),
+a library from outside this project (MIT) that loads AMD's unchanged Windows
+DLLs into a Linux program. With Settings > Display > Upscaling on FSR 4, a
+**Get FSR 4** row follows it: it downloads ffx-vk-linux (its `portable`
+branch with the RDNA 4 fixes of its pull request #1), the SPIRV-Tools it
+builds with, AMD's two DLLs and AMD's licence, checks every file against
+`tools/characters/ttt2char/fsr4.lock.json`, builds the library with the PC's
+own compiler and CMake (about 40 MB downloaded, under a minute), and puts it
+with AMD's files in `~/.local/share/ttt2/fsr4` (`bridge.ini` there records
+what was built). Nothing of it is part of this project or a release. The
+building needs CMake 3.20 or newer, Ninja (or Make), pkg-config and the
+headers of OpenSSL, libdrm and Vulkan; when one is missing, the task says
+which and the command that installs them, for example
+`sudo pacman -S --needed cmake ninja pkgconf openssl libdrm vulkan-headers vulkan-icd-loader`
+(Arch), `sudo apt install cmake ninja-build pkg-config libssl-dev libdrm-dev libvulkan-dev`
+(Debian, Ubuntu), `sudo dnf install cmake ninja-build pkgconf-pkg-config openssl-devel libdrm-devel vulkan-loader-devel vulkan-headers`
+(Fedora), `sudo zypper install cmake ninja pkg-config libopenssl-devel libdrm-devel vulkan-devel vulkan-headers`
+(openSUSE). Downloads stay in `~/.cache/ttt2/fsr4/downloads` for the next
+time; Cancel stops it and changes nothing. Once the files are there the row
+says where and reads **Get FSR 4 Again**; a newer launcher that pins another
+version shows **Update FSR 4**. **Remove FSR 4**, under it and there as long as
+the files are, whatever Upscaling is on, deletes them and the downloads after a
+question; Upscaling keeps its choice. The game checks AMD's files and the library
+before it loads them, and uses FSR 3 (saying why in its log) without them.
+
+### Neural Rendering (DLSS 5)
+
+DLSS 5 is NVIDIA's neural rendering. [DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD), a community project
+(MIT), runs its network on RDNA 4 cards (AMD Radeon RX 9000 series); neither AMD nor NVIDIA makes or supports that.
+Nothing of it and nothing of NVIDIA's is part of this project or a release. The network itself is in `nvngx_dlssnr.dll`,
+which comes with games that have DLSS 5: you need your own copy, version **310.9.16** or **310.8.0** (no other works).
+NVIDIA licenses that file for use with its own graphics cards.
+
+**What it needs**: an x86-64 computer, an RDNA 4 card (AMD Radeon RX 9000 series) with Mesa 26.2 or newer (Linux) or AMD
+Software 25.10.2 or newer (Windows, where it is experimental: it has not been tried with AMD's own driver there yet).
+Other cards are not supported. The launcher asks the installed game whether this PC can run it when Settings opens
+(`--dlss5-check`), in the background. A Radeon RX 9060 XT just holds 60 fps with it at 2560 × 1440 on Linux; where the
+graphics card is too slow, the game leaves parts of it out for that run, and says so in its log.
+
+**Get Neural Rendering** (Settings > Display, under Neural Rendering) opens the file browser for your
+`nvngx_dlssnr.dll`, checks it, and only then downloads the pinned source of DLSSNR-AMD (2.4 MB, from GitLab) and on
+Linux the shader compiler glslang (7.8 MB, from GitHub), checks both against
+`tools/characters/ttt2char/dlss5.lock.json`, builds the game's plugin (`plugins/nr`) and the engine's shaders on your
+PC, and has the engine's own extractor make the network's files from your DLL, which is only read. Everything goes into
+the data folder's `dlss5` at once at the end (`~/.local/share/ttt2/dlss5`, `%LOCALAPPDATA%\TTT2Ultimate\dlss5`, about
+270 MB); `dlss5.json` there lists every file with its SHA-256, which the game checks at each start. Last, the installed
+game gets the graphics driver ready for it (`--dlss5-prepare`: half a minute on Linux, longer on Windows), so that its
+first start does not have to. Cancel stops it; up to that last step it changes nothing.
+
+- **Linux** builds it with the PC's own CMake 3.20 or newer, Ninja (or Make), C++ compiler and Vulkan headers; when one
+  is missing, the task says which and the command that installs them, for example `sudo pacman -S --needed cmake ninja
+  clang vulkan-headers vulkan-icd-loader`.
+- **Windows** builds it with the tools and libraries Set Up Game prepared, glslang among them; when they are not
+  complete, the task says so. Its log is with the other setup logs.
+
+After an update of the launcher and the game the plugin may have to be built again: the row then reads **Update Neural
+Rendering**, which keeps the network's files and does not ask for the DLL. When the game stops while it is starting it
+(a driver that crashes, say), it leaves Neural Rendering off from then on; the switch shows it off with the reason, and
+turning it on tries again. The downloads kept for the next time are in `~/.cache/ttt2/dlss5` (Windows: `local\dlss5` in
+the launcher's folder).
+
+**Remove Neural Rendering**, the row under it, is there as long as any of its files are, also when they are damaged or
+this PC cannot run it any more (another graphics card, say). It says how much space it frees and asks first. Then it
+turns Neural Rendering off and deletes what Get Neural Rendering made: the files in the `dlss5` folder, the downloads,
+and what the game prepared for it (`~/.cache/ttt2/nr`, `%LOCALAPPDATA%\TTT2Ultimate\cache\nr`). It does not touch your own
+`nvngx_dlssnr.dll`, and it leaves files in those folders that the launcher did not make. While the game or a task runs
+it is greyed. When a file is in use, the launcher says which; close what uses it and choose Remove again.
 
 ### The launcher Set Up Game builds
 
@@ -385,12 +544,34 @@ Turnip from another Mesa release (`MESA_VERSION`, `MESA_SHA256`) and writes it a
 When the game starts with a driver you installed and it does not start there (it fails, or ends the game's or the
 shaders' process), the game runs on Automatic, Vulkan driver is set back to Automatic, the game says which driver
 failed and the launcher says why. One that starts but makes no picture (Android's Vulkan loader makes the swapchain
-from the driver's answers, and it cannot) ends the game at once; the launcher starts it again on Automatic. **Remove
+from the driver's answers, and it cannot, whichever way the game asks) ends the game at once; the launcher starts it
+again on Automatic. Where Automatic or the phone's own driver makes no picture, the game ends too, and the launcher says
+so and to choose another driver. **Remove
 {name}** (one row per driver, pressed twice) takes a driver out of the app; if the
 game takes it, Vulkan driver goes back to Automatic. Pipelines are kept for each driver apart: Prepare shaders before
 playing makes them for the driver chosen (another driver's are of no use to it), and a driver chosen again finds its
-own. The GPU check (Check the GPU again) checks the driver chosen. On Linux and Windows the game uses the PC's own
-driver: there is no such row.
+own. The GPU check checks the driver chosen, and runs again by itself when you choose another or the app is updated; where
+it says that the game cannot run, Home says so and why before you install the game. On
+Linux and Windows the game uses the PC's own driver: there is no such row.
+
+### Ray tracing on a phone
+
+**Settings > Display > Ray tracing** (Off, Low or High) is there on phones too, marked Experimental: the fights lit by rays
+from each stage's own lamps, fires and sky, [as on a computer](#ray-tracing). It is off unless you turn it on, and no
+Graphics setting turns it on.
+
+- **It needs a phone whose Vulkan driver offers ray queries** (`VK_KHR_ray_query`), for example one with an Adreno 740, an
+  Adreno 750 or an Adreno of the 800 series. The app's GPU check finds out, for the driver the game takes; where that one
+  cannot, the row is greyed and says what is missing. Another driver may have it: choose it in [Vulkan
+  driver](#vulkan-driver) and the row follows. While the check runs, the row says so.
+- **It is slow.** The light was made for a computer's graphics card, and it is very hard work even for the fastest phones:
+  expect far fewer frames a second, a hot phone and a battery that empties quickly. On a Snapdragon 8 Gen 3 (Adreno 750)
+  a practice fight on Winter Palace ran at about 12 fps at 1280 × 720 on Low, and at 12 to 14 from 960 × 540. Try Low
+  first, and lower the Resolution.
+- An installed game that another version of the app built does not know the setting: update the game first.
+
+If the picture looks wrong, turn it off, and [tell us](https://github.com/Petexy/Golden-Fist-Launcher/issues) with the GPU
+check and the game's log (both have a Share row in Settings > Launcher).
 
 ## Languages
 

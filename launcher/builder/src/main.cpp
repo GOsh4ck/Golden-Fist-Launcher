@@ -150,6 +150,12 @@ struct Kit {
     std::string needs; // of the C and C++ libraries, in words ("glibc 2.38 and ...")
     std::vector<std::string> compile, link, libraries, flags;
     std::vector<std::string> ordered; // ARM64: for compile too where the computer lacks x86-64's memory order
+    // The compiler that comes with the kit (Android's and the AppImage's): it compiles and links. None in a kit made
+    // for this system's own.
+    std::string compiler;
+    // (the AppImage's) For another compiler that is chosen all the same: the kit's C and C++ libraries. It only
+    // compiles; the kit's links.
+    std::vector<std::string> chosen;
 #if defined(__aarch64__)
     std::vector<std::string> ordered_ldapr; // ... in its place where the processor has LDAPR (older kits: none)
 #endif
@@ -158,7 +164,7 @@ struct Kit {
     // apart from the rest of the kit. Its own compiler (clang and lld in one program, which argv[0] tells what
     // to be) and cafe-recomp.
     fs::path tools;
-    std::string compiler, compiler_name, recomp;
+    std::string compiler_name, recomp;
 #endif
 };
 
@@ -176,20 +182,21 @@ Kit read_kit() {
     kit.folder = fs::path(kit_folder).lexically_normal();
     if (!kit.folder.has_filename()) kit.folder = kit.folder.parent_path(); // (a trailing slash)
     kit.tools = tools && *tools == '/' ? fs::path(tools) : self.parent_path();
-    std::vector<std::string> compiler, compiler_name, recomp;
+    std::vector<std::string> compiler_name, recomp;
 #endif
+    std::vector<std::string> compiler;
     std::ifstream ini(kit.folder / "kit.ini"), version(kit.folder / "VERSION");
     if (!ini || !std::getline(version, kit.version)) {
         fail("the launcher is incomplete: " + kit.folder.string() + " has no kit.ini or VERSION");
     }
     std::map<std::string, std::vector<std::string>*> lists = {
         {"compile", &kit.compile}, {"link", &kit.link}, {"libraries", &kit.libraries}, {"flags", &kit.flags},
-        {"ordered", &kit.ordered}
+        {"ordered", &kit.ordered}, {"compiler", &compiler}, {"chosen", &kit.chosen}
 #if defined(__aarch64__)
         , {"ordered_ldapr", &kit.ordered_ldapr}
 #endif
 #if defined(__ANDROID__)
-        , {"compiler", &compiler}, {"compiler_name", &compiler_name}, {"recomp", &recomp}
+        , {"compiler_name", &compiler_name}, {"recomp", &recomp}
 #endif
     };
     for (std::string line; std::getline(ini, line);) {
@@ -217,9 +224,14 @@ Kit read_kit() {
     if (compiler.size() != 1 || compiler_name.size() != 1 || recomp.size() != 1) {
         fail("the launcher is incomplete: its kit.ini names no compiler or cafe-recomp");
     }
-    kit.compiler = compiler[0];
     kit.compiler_name = compiler_name[0];
     kit.recomp = recomp[0];
+#endif
+    if (!compiler.empty()) kit.compiler = compiler[0];
+#if !defined(__ANDROID__)
+    if (!kit.compiler.empty() && !fs::exists(kit.compiler, ec)) {
+        fail("the launcher is incomplete: " + kit.compiler + " is missing");
+    }
 #endif
     if (!fs::exists(kit.folder / kStub, ec)) {
         fail("the launcher is incomplete: " + kit.folder.string() + " has no " + kStub);
@@ -352,6 +364,11 @@ void check_space(const fs::path& folder, uint64_t needed, const std::string& wha
     }
 }
 
+// What a failed step's message adds when less than `needed` is left where it wrote.
+std::string if_full(const fs::path& folder, uint64_t needed) {
+    return free_space(folder) < needed ? ": the disk with " + folder.string() + " is full" : "";
+}
+
 // ---------------------------------------------------------------- the work folder
 
 // run-XXXXXX in the work root, locked while the build runs: a build that
@@ -370,7 +387,16 @@ public:
             if (g_resume && entry.path().filename() == "run-resume") continue;
 #endif
             const int fd = ::open((entry.path() / "lock").c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) continue;
+            if (fd < 0) {
+                // (No lock: a build that has just made its folder, or one whose deletion was cut short.)
+                const bool none = errno == ENOENT;
+                const auto changed = fs::last_write_time(entry.path(), ec);
+                if (none && !ec && fs::file_time_type::clock::now() - changed > std::chrono::hours(1)) {
+                    log("deleting what is left of a work folder: %s", entry.path().c_str());
+                    fs::remove_all(entry.path(), ec);
+                }
+                continue;
+            }
             if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
                 log("deleting the work folder of a build that was stopped: %s", entry.path().c_str());
                 fs::remove_all(entry.path(), ec);
@@ -467,12 +493,16 @@ struct Build {
 // in cafe/ppc_ops.h), the kit's flags, and linking C++ (gcc, the C driver,
 // compiles C++ but leaves out its libraries) with GCC's C++ library, which
 // the kit's runtime was compiled against.
-#if defined(__ANDROID__)
-// On Android: the kit's Clang, and LLVM's C++ library, which the runtime was compiled against (the NDK's).
-constexpr const char* kProbe = R"probe(#include "cafe/generated.h"
+// With a kit that has its own compiler (Android's, the AppImage's): LLVM's C++ library, which its runtime was
+// compiled against.
+constexpr const char* kOwnProbe = R"probe(#include "cafe/generated.h"
 #include "cafe/ppc_ops.h"
-#if !defined(__clang__) || !__has_cpp_attribute(clang::musttail)
-#error "the kit's compiler is not a Clang with [[clang::musttail]]"
+#if defined(__clang__)
+#if !__has_cpp_attribute(clang::musttail)
+#error "this Clang has no [[clang::musttail]]: a newer Clang is needed"
+#endif
+#elif !defined(__GNUC__) || __GNUC__ < 15
+#error "GCC 15 or newer, or Clang, is needed ([[gnu::musttail]])"
 #endif
 #include <cmath>
 #include <string>
@@ -487,7 +517,7 @@ int main(int argc, char**) {
     return argc;
 }
 )probe";
-#else
+#if !defined(__ANDROID__)
 constexpr const char* kProbe = R"probe(#include "cafe/generated.h"
 #include "cafe/ppc_ops.h"
 #if defined(__clang__)
@@ -584,18 +614,22 @@ std::optional<std::string> identify(Compiler& compiler) {
 std::optional<std::string> probe(const Compiler& compiler, const Kit& kit, const fs::path& work) {
     {
         std::ofstream source(work / "probe.cpp");
-        source << kProbe;
+#if defined(__ANDROID__)
+        source << kOwnProbe;
+#else
+        source << (kit.compiler.empty() ? kProbe : kOwnProbe);
+#endif
         if (!source) fail("cannot write in " + work.string());
     }
     Command compile{compiler.command};
     compile.argv.insert(compile.argv.end(), kit.compile.begin(), kit.compile.end());
-#if defined(__ANDROID__)
-    // (Compiled only: probe_kit links, with the kit's own link line.)
-    compile.argv.insert(compile.argv.end(), {(work / "probe.cpp").string(), "-c", "-o", (work / "probe.o").string()});
-#else
-    compile.argv.insert(compile.argv.end(), {(work / "probe.cpp").string(), "-o", (work / "probe").string(), "-pie"});
-    compile.argv.insert(compile.argv.end(), kit.flags.begin(), kit.flags.end());
-#endif
+    if (!kit.compiler.empty()) {
+        // (Compiled only: probe_kit links, with the kit's own compiler and link line.)
+        compile.argv.insert(compile.argv.end(), {(work / "probe.cpp").string(), "-c", "-o", (work / "probe.o").string()});
+    } else {
+        compile.argv.insert(compile.argv.end(), {(work / "probe.cpp").string(), "-o", (work / "probe").string(), "-pie"});
+        compile.argv.insert(compile.argv.end(), kit.flags.begin(), kit.flags.end());
+    }
     if (const Ran ran = run_logged(compile); !ran.ok()) {
         const std::string error = ran.reason();
         const bool c_driver = error.find("undefined reference") != std::string::npos ||
@@ -656,8 +690,9 @@ void check_tools(const Kit& kit) {
 // The kit's libraries, for this compiler's link; fails naming those that
 // are missing.
 void find_libraries(Build& build) {
-    const std::vector<fs::path> folders = library_folders(build.compiler.command);
     build.libraries.clear();
+    if (build.kit.libraries.empty()) return; // (all in the kit)
+    const std::vector<fs::path> folders = library_folders(build.compiler.command);
     std::vector<std::string> missing;
     std::set<fs::path> run_paths;
     for (const std::string& soname : build.kit.libraries) {
@@ -704,6 +739,7 @@ Ran link(const Build& build, const std::vector<fs::path>& objects, const fs::pat
         if (!out) fail("cannot write " + response.string());
     }
     Command command{build.compiler.command};
+    if (!build.kit.compiler.empty()) command.argv = {build.kit.compiler};
     command.argv.push_back("@" + response.string());
     return run_logged(command);
 }
@@ -733,9 +769,11 @@ std::optional<std::string> probe_kit(const Build& build) {
 #endif
 }
 
-// --compiler, else $CXX, else the first of clang++ and g++ (any version) that
-// can build the game and with which the kit links into a program that
-// starts; with the libraries for it.
+// The kit's own compiler where it has one, unless --compiler or $TTT2_COMPILER
+// names another (not $CXX: that is for programs built with the system's
+// libraries). Else --compiler, else $CXX, else the first of clang++ and g++
+// (any version) that can build the game and with which the kit links into a
+// program that starts; with the libraries for it.
 void choose_compiler(Build& build, const std::optional<std::string>& named) {
     std::vector<std::vector<std::string>> candidates;
 #if defined(__ANDROID__)
@@ -744,10 +782,12 @@ void choose_compiler(Build& build, const std::optional<std::string>& named) {
     candidates.push_back({named ? *named : build.kit.compiler});
     if (!named) name_program(build.kit.compiler, build.kit.compiler_name);
 #else
-    const char* cxx = std::getenv("CXX");
-    const bool chosen = named || (cxx && !words(cxx).empty());
+    const bool own = !build.kit.compiler.empty();
+    const char* cxx = std::getenv(own ? "TTT2_COMPILER" : "CXX");
+    const bool chosen = own || named || (cxx && !words(cxx).empty());
     if (named) candidates.push_back({*named});
-    else if (chosen) candidates.push_back(words(cxx));
+    else if (cxx && !words(cxx).empty()) candidates.push_back(words(cxx));
+    else if (own) candidates.push_back({build.kit.compiler});
     else for (const std::string& program : compiler_candidates()) candidates.push_back({program});
 #endif
     std::string reasons;
@@ -765,6 +805,17 @@ void choose_compiler(Build& build, const std::optional<std::string>& named) {
                 log("%s is a compiler tried already", name.c_str());
                 continue;
             }
+#if !defined(__ANDROID__)
+            if (own) {
+                // (Folders that the player's environment adds would come before the kit's own C library.)
+                for (const char* name : {"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH"}) {
+                    unsetenv(name);
+                }
+                if (command[0] != build.kit.compiler) {
+                    build.kit.compile.insert(build.kit.compile.end(), build.kit.chosen.begin(), build.kit.chosen.end());
+                }
+            }
+#endif
             if (!reason) reason = probe(compiler, build.kit, build.work->folder());
         }
         if (reason) {
@@ -920,7 +971,7 @@ std::vector<fs::path> compile(const Build& build, const fs::path& generated, con
                 if (!succeeded(ended)) {
                     const bool killed = WIFSIGNALED(ended.status) && WTERMSIG(ended.status) == SIGKILL;
                     fail("compiling " + source.filename().string() + " failed (" + describe(ended) + ")" +
-                         (killed ? ": out of memory? With --jobs fewer compile at a time" : ""));
+                         (killed ? ": out of memory? With --jobs fewer compile at a time" : if_full(objects, 50'000'000)));
                 }
                 largest = std::max(largest, ended.peak_bytes);
 #if defined(__ANDROID__)
@@ -970,7 +1021,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     } else {
         fs::remove_all(generated, ec);
         if (const Ran ran = run_logged({{build.kit.recomp, (work / "Tekken.rpx").string(), generated.string()}}); !ran.ok()) {
-            fail("translating the game's code failed: " + ran.reason());
+            fail("translating the game's code failed: " + ran.reason() + if_full(work, 50'000'000));
         }
         if (!std::ofstream(generated / ".translated")) fail("cannot write in " + generated.string());
         if (!keep) fs::remove(work / "Tekken.rpx", ec);
@@ -983,7 +1034,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     step("link", "Linking the game program");
     const fs::path program = work / "libttt2.so"; // (the app loads it: kit.ini links it so on a phone)
     if (const Ran ran = link(build, objects, program); !ran.ok()) {
-        fail("linking the game program failed: " + ran.reason());
+        fail("linking the game program failed: " + ran.reason() + if_full(work, kProgramBytes));
     }
     if (!keep) fs::remove_all(work / "objects", ec);
     return program;
@@ -1004,7 +1055,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     if (const Ran ran = run_logged({{(build.kit.folder / "bin/cafe-recomp").string(), (work / "Tekken.rpx").string(),
                                      generated.string()}});
         !ran.ok()) {
-        fail("translating the game's code failed: " + ran.reason());
+        fail("translating the game's code failed: " + ran.reason() + if_full(work, 50'000'000));
     }
     // (Each step's leftovers go as soon as they are not needed: the copy
     // step needs their room when the work folder is on the install's file
@@ -1019,7 +1070,7 @@ fs::path build_program(const Build& build, const std::vector<uint8_t>& rpx) {
     step("link", "Linking the game program");
     const fs::path program = work / "ttt2";
     if (const Ran ran = link(build, objects, program); !ran.ok()) {
-        fail("linking the game program failed: " + ran.reason());
+        fail("linking the game program failed: " + ran.reason() + if_full(work, kProgramBytes));
     }
     if (!build.work->keep()) fs::remove_all(work / "objects", ec);
     return program;
@@ -1090,10 +1141,14 @@ int install(const Options& options) {
     Game game(game_path);
     const std::vector<uint8_t> rpx = game.rpx();
     const fs::path target = install_target(chosen);
+    if (const std::string why = cannot_write(target); !why.empty()) fail(why);
     uint64_t needed = program_room(options, target);
     std::error_code ec;
     for (const auto& [path, size] : game.files()) {
-        if (!fs::exists(fs::symlink_status(target / "game" / path, ec))) needed += size;
+        const fs::path file = target / "game" / path;
+        if (fs::exists(fs::symlink_status(file, ec))) continue;
+        needed += size;
+        fs::remove(file.string() + ".part", ec); // (an install stopped while it copied this file: its room is needed)
     }
     check_space(target, needed, "the game");
     Build build = prepare(options);
@@ -1119,6 +1174,8 @@ int update(const Options& options) {
     std::error_code ec;
     if (!fs::exists(folder / kMarker, ec)) fail(folder.string() + " holds no complete install of " + kName);
     const std::vector<uint8_t> rpx = Game(folder).rpx();
+    if (const std::string why = cannot_write(folder); !why.empty()) fail(why);
+    fs::remove(folder / (std::string(kName) + ".part"), ec); // (an update stopped while it copied: its room is needed)
     check_space(folder, program_room(options, folder), "the game program");
     Build build = prepare(options);
 
@@ -1181,7 +1238,8 @@ void usage(FILE* out) {
                  "  --work DIR       where to build (default $XDG_CACHE_HOME/ttt2/build)\n"
                  "  --jobs N         compiles at a time (default: as processors and memory allow)\n"
                  "  --keep           keep what was built in the work folder\n"
-                 "  --compiler PATH  the C++ compiler (default $CXX, else clang++, else g++ 15+)\n"
+                 "  --compiler PATH  the C++ compiler (default the kit's own, or $TTT2_COMPILER; in a kit without one\n"
+                 "                   $CXX, else clang++, else g++ 15+)\n"
                  "Progress for the launcher, one line each on stdout:\n"
                  "  @step <id> <text>   check, extract, recompile, compile, link, copy, finish\n"
                  "  @progress <done> <total>   in the step (compile: files; copy: bytes)\n"
