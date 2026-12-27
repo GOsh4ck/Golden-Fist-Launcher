@@ -280,7 +280,7 @@ def build(root, folder, digest, tools, run, report, target=PROGRAM_TARGET, clean
     for dll in program.parent.glob('*.dll'):
         shutil.copy2(dll, part / dll.name)
     if final.exists(): shutil.rmtree(final)
-    part.replace(final)
+    setup_game.put(part, final)
     previous = current(folder)
     write_current(folder, {'digest': digest, 'folder': final.name, 'program': program.name})
     # (Older builds go; the one before stays, and any still running cannot be deleted yet: next time.)

@@ -1,5 +1,6 @@
 # Included after portable dependencies and recomp/ have been configured.
 set(SDL3_DIR "${CMAKE_SOURCE_DIR}/third_party/windows/SDL3-3.4.18/x86_64-w64-mingw32/lib/cmake/SDL3")
+# (The library is find_package's and the Neural Rendering plugin's: the game takes Vulkan by function pointers.)
 set(Vulkan_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include" CACHE PATH "" FORCE)
 set(Vulkan_LIBRARY "${CMAKE_SOURCE_DIR}/third_party/windows/libvulkan-1.dll.a" CACHE FILEPATH "" FORCE)
 set(SHADERC_LIBRARY "${CMAKE_SOURCE_DIR}/build-windows-shaderc/libshaderc/libshaderc_shared.dll.a")

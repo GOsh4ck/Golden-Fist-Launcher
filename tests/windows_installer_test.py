@@ -8,7 +8,9 @@ import unittest
 DRIVER=Path(sys.argv.pop(1)).resolve()
 class Installer(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory()
+        # (A virus scanner may still have a program open that has just run or been written: what it keeps from being
+        # deleted stays in the temporary folder. A player's setup runs this test and must not stop for that.)
+        self.temp=tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root=Path(self.temp.name)
         self.source=self.root/'source'
         (self.source/'code').mkdir(parents=True)

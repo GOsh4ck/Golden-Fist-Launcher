@@ -4,6 +4,9 @@
 
 #include <jni.h>
 #endif
+#if defined(_WIN32)
+#include "gpu/vulkan/loader.h"
+#endif
 
 #include "cafe/input.h"
 #include "cafe/runtime.h"
@@ -957,6 +960,10 @@ bool open_window(const char* title) {
                                     (active.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
     if (g_window == nullptr) {
         std::fprintf(stderr, "ttt2: no window: %s\n", SDL_GetError());
+#if defined(_WIN32)
+        // (Without one the game would run on unseen, only heard.)
+        if (!SDL_Vulkan_LoadLibrary(nullptr)) fatal("%s", gpu::vk::kNoVulkan);
+#endif
         return false;
     }
     update_size();

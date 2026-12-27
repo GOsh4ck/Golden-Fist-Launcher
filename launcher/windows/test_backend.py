@@ -168,7 +168,7 @@ class LauncherBackend(unittest.TestCase):
             step=out.getvalue().splitlines()[-1].split()[1]
             ran.append((step, Path(command[5] if command[0]=='powershell.exe' else command[-1]).name))
         with contextlib.redirect_stdout(out), mock.patch('backend.run_command', side_effect=run), \
-             mock.patch.object(setup_game, 'validate_setup_paths'), \
+             mock.patch.object(setup_game, 'validate_setup_paths'), mock.patch.object(setup_game, 'vulkan_check'), \
              mock.patch.object(setup_game, 'ensure_tools', return_value=Path(self.settings.values['tools'])), \
              mock.patch.object(setup_game, 'ensure_fsr4') as fsr4, \
              mock.patch.object(setup_game, 'prepare_rpx', return_value=self.root/'local/windows-setup/Tekken.rpx'), \

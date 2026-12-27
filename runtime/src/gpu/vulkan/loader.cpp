@@ -1,7 +1,7 @@
-// Vulkan by function pointers on Android (see loader.h). Built on Android
-// only: volk.h is force-included in every unit of the runtime there, and
-// volk's own source is compiled here, so that the pointers and what fills
-// them are always linked together.
+// Vulkan by function pointers on Android and Windows (see loader.h). Built
+// there only: volk.h is force-included in every unit of the runtime that
+// calls Vulkan, and volk's own source is compiled here, so that the pointers
+// and what fills them are always linked together.
 
 #include "gpu/vulkan/loader.h"
 
@@ -14,7 +14,9 @@
 #include <mutex>
 #include <string>
 
+#if defined(__ANDROID__)
 #include <dlfcn.h>
+#endif
 
 #define VOLK_IMPLEMENTATION
 #include "volk.h"
@@ -22,6 +24,7 @@
 namespace cafe::gpu::vk {
 namespace {
 
+#if defined(__ANDROID__)
 // Android's driver interface as a Vulkan driver made for Android shows it to
 // the system's loader: the symbol HMI is the driver's module; opening its
 // device "vk0" gives the driver's vkGetInstanceProcAddr (the layouts of
@@ -59,11 +62,8 @@ static_assert(offsetof(HalModule, methods) == 32 && sizeof(HalModule) == 248, "h
 static_assert(sizeof(HalDevice) == 120 && offsetof(HalVulkanDevice, get_instance_proc_addr) == 136,
               "hw_device_t, hwvulkan_device_t of 64-bit Android");
 
-std::once_flag g_once;
 PFN_vkGetInstanceProcAddr g_given = nullptr; // use_vulkan_driver()
 std::string g_given_name;
-PFN_vkCreateInstance g_create_instance = nullptr;
-PFN_vkCreateDevice g_create_device = nullptr;
 
 // The vkGetInstanceProcAddr of a library, by whichever interface it has.
 PFN_vkGetInstanceProcAddr entry_of(void* library, const char** interface) {
@@ -87,6 +87,11 @@ PFN_vkGetInstanceProcAddr entry_of(void* library, const char** interface) {
     *interface = "no Vulkan library";
     return nullptr;
 }
+#endif
+
+std::once_flag g_once;
+PFN_vkCreateInstance g_create_instance = nullptr;
+PFN_vkCreateDevice g_create_device = nullptr;
 
 VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                              const VkAllocationCallbacks* allocator, VkDevice* device) {
@@ -107,9 +112,11 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
 }
 
 // Once, at the first Vulkan call: the pointers of the functions without an
-// instance, from the given library, TTT2_VULKAN_DRIVER's, or the system's.
+// instance, from the system's loader; on Android from the given library or
+// TTT2_VULKAN_DRIVER's before it.
 void load() {
     std::call_once(g_once, [] {
+#if defined(__ANDROID__)
         if (g_given != nullptr) {
             volkInitializeCustom(g_given);
             std::fprintf(stderr, "ttt2: Vulkan: from %s\n", g_given_name.c_str());
@@ -128,6 +135,12 @@ void load() {
         } else if (volkInitialize() != VK_SUCCESS) {
             fatal("Vulkan: the system's libvulkan.so cannot be loaded: %s", dlerror());
         }
+#else
+        if (volkInitialize() != VK_SUCCESS) {
+            std::fprintf(stderr, "ttt2: Vulkan: vulkan-1.dll cannot be loaded\n");
+            fatal("%s", kNoVulkan);
+        }
+#endif
         if (vkCreateInstance == nullptr) fatal("Vulkan: the driver gives no vkCreateInstance");
         g_create_instance = vkCreateInstance;
         vkCreateInstance = create_instance;
@@ -169,14 +182,17 @@ VKAPI_ATTR VkResult VKAPI_CALL first_enumerate_instance_version(uint32_t* versio
     return true;
 }();
 
+#if defined(__ANDROID__)
 void given(PFN_vkGetInstanceProcAddr get, const char* name) {
     if (vkCreateInstance != first_create_instance) fatal("Vulkan: a driver was given after Vulkan was first used");
     g_given = get;
     g_given_name = name != nullptr ? name : "the driver given";
 }
+#endif
 
 } // namespace
 
+#if defined(__ANDROID__)
 void use_vulkan_driver(void* library, const char* name) {
     const char* interface = "";
     const PFN_vkGetInstanceProcAddr get = entry_of(library, &interface);
@@ -192,5 +208,6 @@ const char* vulkan_driver_name() {
     load();
     return g_given_name.empty() ? nullptr : g_given_name.c_str();
 }
+#endif
 
 } // namespace cafe::gpu::vk
