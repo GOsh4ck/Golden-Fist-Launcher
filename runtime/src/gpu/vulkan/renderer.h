@@ -56,6 +56,7 @@
 #include "gpu/vulkan/nr.h"
 #include "gpu/vulkan/nr_guard.h"
 #include "gpu/vulkan/nr_heads.h"
+#include "gpu/vulkan/swapchain_asks.h"
 #include "latte/program.h"
 #include "latte/shader_abi.h"
 #include "latte/shadow_lookup.h"
@@ -948,6 +949,8 @@ private:
     void note_presentation(double scheduled, double presented);
     // `why`: for the log (the first, the window's size, out of date...).
     void create_swapchain(VkFormat image_format, const char* why);
+    SwapchainAnswer try_swapchain(VkFormat image_format, const char* why, uint32_t step, bool old_spent);
+    uint32_t swapchain_step_ = 0; // of swapchain_asks.h: where the last one was made, the next begins there
     // Presents image `index` once its copy (timeline value `ready`) is done;
     // `present_id` > 0 tags the present for present waits. False if the
     // swapchain had to be recreated (nothing was presented).
@@ -1081,7 +1084,9 @@ private:
     std::vector<float> swap_delays_;              // GPU thread: swap after its vblank, ms (statistics)
     std::atomic<int32_t> refresh_lead_{0};        // title vblank to the frame's first image, in refreshes
     int64_t frame_due();
-    bool compute_present_ = false;        // presenting from a compute queue with a scaling shader
+    std::atomic<bool> compute_present_{false}; // presenting from a compute queue with a scaling shader
+    void make_present_commands();
+    void present_from_rendering_queue();
     uint32_t present_family_ = 0;
     VkQueue present_queue_handle_ = VK_NULL_HANDLE;
     VkPipelineLayout scale_layout_ = VK_NULL_HANDLE;

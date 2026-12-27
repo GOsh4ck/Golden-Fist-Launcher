@@ -520,7 +520,9 @@ Turnip from another Mesa release (`MESA_VERSION`, `MESA_SHA256`) and writes it a
 When the game starts with a driver you installed and it does not start there (it fails, or ends the game's or the
 shaders' process), the game runs on Automatic, Vulkan driver is set back to Automatic, the game says which driver
 failed and the launcher says why. One that starts but makes no picture (Android's Vulkan loader makes the swapchain
-from the driver's answers, and it cannot) ends the game at once; the launcher starts it again on Automatic. **Remove
+from the driver's answers, and it cannot, whichever way the game asks) ends the game at once; the launcher starts it
+again on Automatic. Where Automatic or the phone's own driver makes no picture, the game ends too, and the launcher says
+so and to choose another driver. **Remove
 {name}** (one row per driver, pressed twice) takes a driver out of the app; if the
 game takes it, Vulkan driver goes back to Automatic. Pipelines are kept for each driver apart: Prepare shaders before
 playing makes them for the driver chosen (another driver's are of no use to it), and a driver chosen again finds its

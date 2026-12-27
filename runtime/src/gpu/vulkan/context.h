@@ -30,6 +30,9 @@
 //           queue, with pauses (ray_light.cpp)
 //   fullfloat  no half floats, 16-bit integers or 16-bit storage: FSR 3's
 //           shaders in full floats
+//   swapstorage, swapimages, swapmode  a swapchain refused whose images a
+//           shader writes, that has more images than the surface needs, or
+//           that is not FIFO: a plainer one (swapchain_asks.h); noswap: each
 // TTT2_GPU=offscreen renders without a window: no surface, no swapchain,
 // frames "shown" at their time (captures work as usual).
 

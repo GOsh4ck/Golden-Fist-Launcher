@@ -460,6 +460,13 @@ if(Vulkan_INCLUDE_DIRS)
     target_compile_features(ray_needs_test PRIVATE cxx_std_20)
     target_compile_options(ray_needs_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     add_test(NAME ray_needs_test COMMAND ray_needs_test)
+
+    # What a swapchain is asked for where it is refused (gpu/vulkan/swapchain_asks.h; the headers only too).
+    add_executable(swapchain_asks_test swapchain_asks_test.cpp)
+    target_include_directories(swapchain_asks_test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src ${Vulkan_INCLUDE_DIRS})
+    target_compile_features(swapchain_asks_test PRIVATE cxx_std_20)
+    target_compile_options(swapchain_asks_test PRIVATE -Wall -Wextra)
+    add_test(NAME swapchain_asks_test COMMAND swapchain_asks_test)
 endif()
 
 # Neural rendering's test panel: its steps, keys and the line it prints (gpu/nr_panel.h).

@@ -44,7 +44,8 @@ std::vector<Check> run_checks(const fs::path& game, const fs::path& folder, cons
 // The first check that fails, as "<title>: <detail>" (the install test action's answer); empty when none.
 std::string failed_check(const std::vector<Check>& checks);
 
-// The game stopped with an error: the code, its last lines (from the end of its log) and where all it wrote is.
+// The game stopped with an error: the code, its last lines (from the end of its log) and where all it wrote is; on a
+// phone that made it no picture, that and what to try.
 std::string stopped_text(int code, const std::string& log_end, const fs::path& log, bool log_there);
 
 } // namespace launcher::model
