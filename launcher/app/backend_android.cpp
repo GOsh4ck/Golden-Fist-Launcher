@@ -547,7 +547,15 @@ namespace {
 // Game jobs following the game now (their thread handles a custom driver's failed start; notice() only when none
 // does), and what one said when it started the game again (notice() shows it).
 std::atomic<int> g_following{0};
-std::string g_fell_back_now;
+struct Told {
+    std::string title, text;
+} g_told_now;
+
+// Whether the game's log says that it could be made no swapchain: it showed nothing. (One made after others were refused
+// is a picture.)
+bool showed_nothing(const std::string& log) {
+    return log.find("ttt2: GPU: no swapchain ") != std::string::npos && log.find("ttt2: GPU: swapchain ") == std::string::npos;
+}
 
 // A custom driver that failed the game (DriverStore's marks: logs/driver-trying left by a :game process that died
 // trying it; logs/driver-taken with no swapchain in the game's log: the game stopped before it showed anything, or
@@ -583,8 +591,7 @@ std::optional<StartFailed> custom_start_failed() {
         const bool left = there(a.game_left());
         const std::string log = read_file(a.game_log(), 64 << 20);
         const bool shown = log.find("ttt2: GPU: swapchain ") != std::string::npos;
-        const bool none = log.find("ttt2: GPU: no swapchain ") != std::string::npos;
-        if (!failed && !shown && none) failed = StartFailed{name_of(id), "it made no swapchain: the game showed nothing", !left};
+        if (!failed && showed_nothing(log)) failed = StartFailed{name_of(id), "it made no swapchain: the game showed nothing", !left};
         else if (!failed && !shown && !left) failed = StartFailed{name_of(id), "the game stopped before it showed anything"};
         fs::remove(taken, ec);
     }
@@ -648,9 +655,11 @@ bool notice(std::string* title, std::string* text, bool* bad, bool task_running)
     if (!g_noticed.first && now - g_noticed.at < 1000) return false;
     g_noticed.at = now;
     // A custom driver that failed the game's start: what the game's job told when the game ended.
-    if (!g_fell_back_now.empty()) {
-        *title = tr("android.driver_fell_back_title", "Custom driver not used");
-        *text = std::exchange(g_fell_back_now, std::string());
+    // (Or that it showed no picture.)
+    if (!g_told_now.text.empty()) {
+        const Told told = std::exchange(g_told_now, Told());
+        *title = told.title;
+        *text = told.text;
         *bad = true;
         return true;
     }
@@ -1368,10 +1377,10 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
     ++g_following; // (at once: the notices wait for the game's end)
     std::thread([gone = job->gone, post, events] {
         auto started = std::chrono::steady_clock::now();
-        bool seen = false, again = false;
-        std::string told;
+        bool seen = false, again = false, restarted = false;
+        Told told;
         const auto tell = [&] {
-            if (!told.empty()) post([told] { g_fell_back_now = told; });
+            if (!told.text.empty()) post([told] { g_told_now = told; });
         };
         while (!gone->load()) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -1382,16 +1391,24 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
             if (!again) {
                 if (const auto failed = custom_start_failed()) {
                     again = true; // (once: Automatic failing too is the game's own end)
-                    told = fell_back_text(*failed);
+                    told = {tr("android.driver_fell_back_title", "Custom driver not used"), fell_back_text(*failed)};
                     if (failed->restart && restart_game(fell_back_toast(failed->name))) {
+                        restarted = true;
                         started = std::chrono::steady_clock::now();
                         seen = false;
                         continue;
                     }
                 }
             }
-            tell();
             const int code = game_end_code(app_places());
+            // No picture on the phone's own driver or Automatic (after a custom driver too: Vulkan driver's row says
+            // that it is set back). HOME says it at length (the model's stopped_text), below what a phone shows of it.
+            if (code != 0 && (!again || restarted) && showed_nothing(read_file(app_places().game_log(), 64 << 20))) {
+                told = {tr("android.no_picture_title", "No picture"),
+                        tr("android.no_picture", "With this Vulkan driver your phone refused every kind of image the game asked "
+                                                 "for. Choose another one in Settings > Launcher > Vulkan driver.")};
+            }
+            tell();
             post([gone, events, code] {
                 if (!gone->load() && events.exited) events.exited(code);
             });

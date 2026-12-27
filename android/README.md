@@ -73,7 +73,8 @@ Both scripts print their usage with `--help`.
   process ends there (a mark in `files/logs` left behind), or the game stops before its first frame (no swapchain
   line in its log), the game takes Automatic, `android.ini` is set back to `auto`, and the game (a toast) and the
   launcher say why (`files/drivers/fallback.txt`). A driver that made no swapchain, in a game the player left, only
-  sets the setting back. Each driver keeps its own pipeline cache (`pipelines-KEY.bin` beside `pipelines.bin`,
+  sets the setting back. With Automatic or the phone's own driver there is nothing to fall back to: a game that gets
+  no swapchain ends, and the launcher says "No picture". Each driver keeps its own pipeline cache (`pipelines-KEY.bin` beside `pipelines.bin`,
   swapped as the driver changes), so Prepare shaders makes the pipelines for the driver the game will take. The
   game's log names the driver (`ttt2: Vulkan: from custom driver "NAME" (...)`).
 - **A game program from elsewhere** (the Import button's picker, or the shared-storage folder above) is checked

@@ -107,6 +107,14 @@ std::string failed_check(const std::vector<Check>& checks) {
 }
 
 std::string stopped_text(int code, const std::string& log_end, const fs::path& log, bool log_there) {
+    // (Android: the game ends itself then, GameActivity.watchFirstPicture; what its last lines say is for a report.)
+    if (log_end.find("ttt2: GPU: no swapchain ") != std::string::npos &&
+        log_end.find("ttt2: GPU: swapchain ") == std::string::npos) {
+        return tr("preflight.no_picture",
+                  "The game showed no picture: with this Vulkan driver your phone refused every kind of image the game asked "
+                  "for. Choose another one in Settings > Launcher > Vulkan driver, then play again. If none of them shows a "
+                  "picture, report it with the game's log (Settings > Launcher > Share the game's log).");
+    }
     const std::vector<std::string> said = last_words(log_end, 3);
     std::string text = said.empty() ? tr("preflight.game_stopped", "The game stopped with an error (exit code {code}).",
                                          {{"code", code}})

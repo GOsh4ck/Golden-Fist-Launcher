@@ -269,7 +269,9 @@ attachment formats and blend state.
 - Ways around what a driver lacks (phones, the Android emulator), each
   taken only then and named in a `ttt2: GPU: ways around` line; a PC's
   GPU has everything and takes none (`TTT2_GPU_FORCE=sets,mremap,bc,streamout`
-  forces them for tests, and `fullfloat` FSR 3's full-precision shaders).
+  forces them for tests, and `fullfloat` FSR 3's full-precision shaders;
+  `swapstorage`, `swapimages`, `swapmode`, `noswap` refuse swapchains,
+  below).
   Without push descriptors, descriptor sets from pools per command-buffer slot, reset when its submission is done.
   Without host import and placed mapping (VK_EXT_map_memory_placed;
   ARM64 Linux uses it), host-visible device memory whose mapping is moved
@@ -801,6 +803,19 @@ attachment formats and blend state.
   the GPU 23.0 -> 19.2 ms a frame, the screen 39.4 -> 43.4 fps. Without storage writes to the swapchain
   the system turns it as before; `TTT2_SYSTEM_TURNS=1` and
   `TTT2_FULL_SWAPCHAIN=1` ask for the old ways.
+- A swapchain that is refused (`gpu/vulkan/swapchain_asks.h`) is asked for
+  again with plainer choices, each kept in the next: not written by a
+  shader (the system turns the image; a compute queue leaves presenting to
+  the rendering queue), as few images as the surface needs (three at
+  least), FIFO. The log has a line for each refusal, and later swapchains
+  begin where one was made. The first ask is the same everywhere. Android's
+  loader makes the images with gralloc, and says VK_ERROR_SURFACE_LOST_KHR
+  where that refuses them: shader writes need the usage GPU_DATA_BUFFER,
+  which its mapper takes with a picture format only from gralloc 4.1, and
+  the loader of Android 14 QPR3 and 15 refuses the swapchain for it (16's
+  goes on). A surface that is really gone (the app in the background) is not
+  asked again: the next one is waited for. With every way refused before
+  the first picture, the Android app ends the game and the launcher says so.
 - The title's motion blur over a jump of its camera: at some hits the title's
   camera stands near the fighters from one frame to the next without its own
   word for a cut, and its blur drew a fighter out over half the screen for one

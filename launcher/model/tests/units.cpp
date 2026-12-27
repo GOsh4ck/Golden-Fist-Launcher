@@ -797,6 +797,11 @@ void preflight() {
     const std::string stopped = stopped_text(139, "one\ntwo\nSegmentation fault\n", "/home/player/game.log", true);
     CHECK(stopped.starts_with("The game stopped with an error (exit code 139). Its last lines:\n"));
     CHECK(stopped.ends_with("\nAll it wrote is in /home/player/game.log."));
+    // (A phone that made the game no swapchain; one made after another was refused is a picture.)
+    const std::string refused = "ttt2: GPU: refused (VkResult -1000000000): a swapchain 1080x2400\n";
+    const std::string none = "ttt2: GPU: no swapchain could be made\n", made = "ttt2: GPU: swapchain 2400x1080\n";
+    CHECK(stopped_text(1, refused + none, "/game.log", true).starts_with("The game showed no picture: "));
+    CHECK(stopped_text(1, refused + made, "/game.log", true).starts_with("The game stopped with an error (exit code 1)."));
 }
 
 // ---------------------------------------------------------------- the model, from golden cases' fixtures

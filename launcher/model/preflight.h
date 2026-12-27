@@ -49,7 +49,8 @@ Check processor_check(const std::vector<std::string>& missing, Processor process
 // what else hides a feature from Windows; empty when the processor has all of them.
 std::string processor_refusal(const std::vector<std::string>& missing);
 
-// The game stopped with an error: the code, its last lines (from the end of its log) and where all it wrote is.
+// The game stopped with an error: the code, its last lines (from the end of its log) and where all it wrote is; on a
+// phone that made it no picture, that and what to try.
 std::string stopped_text(int code, const std::string& log_end, const fs::path& log, bool log_there);
 
 } // namespace launcher::model
