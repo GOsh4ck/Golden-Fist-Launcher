@@ -25,6 +25,9 @@
 //           shader on upload (textures.cpp)
 //   streamout  no vertexPipelineStoresAndAtomics: stream-out written by a
 //           compute pass, the vertex shader made a compute shader (draw.cpp)
+//   noncoherent  no memory that the processor caches and the GPU sees through
+//           those caches (some Adreno GPUs): its caches written back and
+//           dropped by hand (guest_caches.h; on a computer a test of that)
 //   rays    no ray queries: the title's own shadows with TTT2_RT_SHADOWS=1 too
 //   oneline no second compute queue: a room's light traced on the drawing
 //           queue, with pauses (ray_light.cpp)
@@ -43,6 +46,8 @@
 #include <vector>
 
 namespace cafe::gpu::vk {
+
+class GuestCaches;
 
 [[noreturn]] void check_failed(const char* expression, VkResult result, const char* file, int line);
 #define VK_CHECK(expression)                                                                                  \
@@ -166,6 +171,10 @@ public:
     // The same without VK_EXT_map_memory_placed (Context::moved_memory): the
     // driver's own mapping moved onto the guest addresses with mremap.
     void move_here(Context& context);
+    // Whether the GPU does not see it through the processor's caches
+    // (guest_caches.h), and what then keeps them in step.
+    bool by_hand() const { return by_hand_; }
+    void keep_in_step(GuestCaches& caches) const;
     // The buffer and offset holding guest bytes [address, address + size), or
     // false if the range is not in an imported region.
     bool locate(uint32_t address, uint32_t size, VkBuffer& buffer, VkDeviceSize& offset) const;
@@ -186,6 +195,9 @@ private:
         VkDeviceSize offset = 0;
     };
     std::vector<Region> regions_;
+    bool by_hand_ = false;
+    void apart(Context& context);
+    void check_by_hand(Context& context);
 };
 
 // What prepare_guest_memory() made, for the renderer; false if it made nothing.

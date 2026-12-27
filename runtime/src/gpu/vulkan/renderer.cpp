@@ -67,6 +67,8 @@ Renderer::Renderer() {
     decode_bc_ = !ctx_.bc_textures;
     ab_bc_ = !decode_bc_ && std::getenv("TTT2_GPU_AB") != nullptr; // (decoded as well, for its "bc" frames)
     if (!ctx_.placed_memory) guest_.init(ctx_);
+    guest_.keep_in_step(caches_);
+    if (caches_.on()) ctx_.ray_query = false; // (rays read guest memory of more than one draw)
     ring_.init(ctx_, kRingSize);
     zeros_ = ctx_.create_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -300,6 +302,7 @@ uint64_t Renderer::submit(bool wait) {
         vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, busy_pool_, 2 * slot_ + 1);
         VK_CHECK(vkEndCommandBuffer(cmd_));
         if (memory_watched() != 0) check_addresses();
+        caches_.written();
         const uint64_t value = ++submitted_;
         // (A copy into a swapchain image: after its acquire, telling the present.)
         const VkSemaphore signals[2] = {timeline_, submit_signal_};
@@ -352,7 +355,12 @@ uint64_t Renderer::submit(bool wait) {
     return submitted_;
 }
 
-uint64_t Renderer::flush() { return submit(false); }
+uint64_t Renderer::flush() {
+    if (!caches_.on()) return submit(false);
+    const uint64_t value = submit(caches_.simulated());
+    caches_.submitted();
+    return value;
+}
 
 // ------------------------------------------ the addresses in it (memory_watch.h)
 
@@ -1082,6 +1090,7 @@ void Renderer::swap() {
         hint_busy_seconds_ = 0; // (busy_seconds_ starts again below)
 #endif
         if (shadows_on_) print_shadow_statistics(frames_);
+        if (caches_.on()) std::fprintf(stderr, "ttt2: gpu: %s\n", caches_.statistics(frames_).c_str());
         if (upscaling_) upscale_statistics();
         framegen_statistics();
         neural_report();

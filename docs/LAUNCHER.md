@@ -74,7 +74,7 @@ the program's) and the added fighters up to date, one after another; Play stays 
 the game is of an older version than the launcher. While the game runs, however it was started, Play, UPDATE and
 Uninstall wait for it to end. What the game writes when Play starts it goes
 to `~/.cache/ttt2/game.log` (of its last start); when it stops with an error,
-its last lines are shown on Home: attach that file to a report.
+its last lines are shown on Home, below the game's name: attach that file to a report.
 
 ### Settings
 
@@ -533,7 +533,8 @@ so and to choose another driver. **Remove
 {name}** (one row per driver, pressed twice) takes a driver out of the app; if the
 game takes it, Vulkan driver goes back to Automatic. Pipelines are kept for each driver apart: Prepare shaders before
 playing makes them for the driver chosen (another driver's are of no use to it), and a driver chosen again finds its
-own. The GPU check checks the driver chosen, and runs again by itself when you choose another or the app is updated. On
+own. The GPU check checks the driver chosen, and runs again by itself when you choose another or the app is updated; where
+it says that the game cannot run, Home says so and why before you install the game. On
 Linux and Windows the game uses the PC's own driver: there is no such row.
 
 ### Ray tracing on a phone

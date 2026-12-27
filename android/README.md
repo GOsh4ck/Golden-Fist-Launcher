@@ -54,7 +54,9 @@ Both scripts print their usage with `--help`.
   always the game's. In the background the game keeps no surface and holds still (no vertical blanks for its main
   loop, no sound frames: it costs no processor time there); back in front it makes a new surface and goes on.
 - **GPU check** (`runtime/src/android/gpu_check.cpp`, its own process so that a driver crash ends only it): the
-  driver, its Vulkan version, each feature the renderer needs, the ways around what is missing, whether the light by
+  driver, its Vulkan version, each feature the renderer needs, the ways around what is missing, whether the GPU shares
+  the processor's caches (`runtime/src/gpu/vulkan/guest_memory_type.h`, the rule the game takes its memory by; "written
+  back by hand" is slower, not wrong), whether the light by
   rays can run (`runtime/src/gpu/vulkan/ray_needs.h`; Settings > Display > Ray tracing reads that line), and a verdict. It
   runs once, and again when the app is updated or another Vulkan driver is chosen (the report's first line and its
   "Vulkan driver in Settings:" say what it is of). The

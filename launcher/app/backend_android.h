@@ -79,6 +79,9 @@ std::string gpu_report(double* written = nullptr);
 // again). kDriver: the choice changed; kReport: there is a new report (the model asks again: ask_card_again).
 enum class GpuCheckNews { kNone, kReport, kDriver };
 GpuCheckNews follow_gpu_check();
+// The GPU check's answer in short where it says the game cannot run with the driver it takes; else empty. Said before
+// an install: building the game takes up to an hour. (The report looked at once a second at most.)
+std::string gpu_refusal();
 // The game's last log, through the system's share sheet.
 bool share_file(const fs::path& file, std::string* error);
 // The app goes to the background (Back on the launcher's first screen: what Android's back does in any app).

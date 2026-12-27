@@ -745,6 +745,10 @@ std::string gpu_summary(const std::string& report) {
     std::string out;
     if (const auto gpu = part(verdict, "the game can run on ", "."))
         out = tr("android.gpu_can_run", "The game can run on {gpu}.", {{"gpu", *gpu}});
+    else if (verdict.ends_with(" lacks memory the processor caches and the GPU can use."))
+        out = tr("android.gpu_no_cached_memory", "The game cannot run on this driver: it has no memory that the "
+                                                 "processor and the GPU can both use at full speed. Without it a "
+                                                 "single picture would take seconds.");
     else if (const auto lacks = part(verdict, "the game cannot run on this driver: it lacks ", "."))
         out = tr("android.gpu_cannot_run", "The game cannot run on this driver: it lacks {missing}.",
                  {{"missing", *lacks}});
@@ -817,6 +821,17 @@ const SettingsLook& settings_look() {
     }
     return g_look;
 }
+
+} // namespace
+
+std::string gpu_refusal() {
+    const std::string& report = settings_look().report;
+    const size_t at = report.rfind("\nVerdict: ");
+    if (report.compare(at == std::string::npos ? 0 : at + 1, 28, "Verdict: the game cannot run") != 0) return {};
+    return gpu_summary(report);
+}
+
+namespace {
 
 // A driver's name for a choice (the blue side has it whole): at most about 24 letters.
 std::string short_name(const std::string& name) {
@@ -1383,7 +1398,9 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
             if (!told.text.empty()) post([told] { g_told_now = told; });
         };
         while (!gone->load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            // (Often until its process shows: one that ends within a second of its start must be seen, or "Playing"
+            // stands for the whole wait below before the player hears why.)
+            std::this_thread::sleep_for(std::chrono::milliseconds(seen ? 1000 : 100));
             const bool runs = game_running_now();
             seen = seen || runs;
             // (Its process starts within seconds; one that never showed is over too.)
@@ -1402,7 +1419,7 @@ std::unique_ptr<model::Job> follow_game(const Post& post, model::JobEvents event
             }
             const int code = game_end_code(app_places());
             // No picture on the phone's own driver or Automatic (after a custom driver too: Vulkan driver's row says
-            // that it is set back). HOME says it at length (the model's stopped_text), below what a phone shows of it.
+            // that it is set back). HOME says it at length too (the model's stopped_text).
             if (code != 0 && (!again || restarted) && showed_nothing(read_file(app_places().game_log(), 64 << 20))) {
                 told = {tr("android.no_picture_title", "No picture"),
                         tr("android.no_picture", "With this Vulkan driver your phone refused every kind of image the game asked "

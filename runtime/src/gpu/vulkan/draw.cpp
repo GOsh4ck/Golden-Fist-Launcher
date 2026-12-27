@@ -2954,10 +2954,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (video_constants_on_ && so_writes.video_count != 0) video_constants(regs, vs, dc);
 
     // Vertex buffers that may be read from video memory need the vertex
-    // indices' range (a replayed stream-out draw writes nothing: left alone).
-    bool track = false;
+    // indices' range (a replayed stream-out draw writes nothing: left alone);
+    // so do caches written back by hand (a replay reads what its frame did).
+    const bool by_hand = caches_.on() && !replaying_;
+    bool track = by_hand;
     if (!shadows_.empty() && !(replaying_ && stream_out && rasterizer_discard)) {
-        track = stream_out && !replaying_;
+        track = track || (stream_out && !replaying_);
         for (uint32_t n = 0; n < 16 && !track; ++n) {
             track = vs->info.vb_extent[n] != 0 && dc.vb[n].size != 0 &&
                     touches_shadow(vb_address[n], uint64_t{vb_address[n]} + dc.vb[n].size);
@@ -3152,6 +3154,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (ps->light && (ps->lit_by == LitBy::kStage || ps->lit_by == LitBy::kPeople) && rays_ != nullptr && !replaying_) {
             ray_person(regs, d, vs, dc, vb_address, convert == Convert::kNone, topology, restart_enabled);
         }
+    }
+
+    if (by_hand) {
+        keep_in_step(vs, ps, dc, vb_address, first_index, last_index, stream_out ? vs_env.stream_out_mask : 0,
+                     vs_env.stream_out_stride);
     }
 
     // Buffers the shaders may read: an address even where empty (zeros_).

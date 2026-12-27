@@ -43,6 +43,7 @@ android.gpu_check_about = Ce que le pilote Vulkan de ce téléphone offre de ce 
 android.gpu_check_failed = La vérification n'a pas pu se faire : Partager la vérification du GPU en envoie la raison.
 android.gpu_check_none = Pas encore faite : Entrée la lance.
 android.gpu_custom_failed = Le pilote personnalisé {name} ne démarre pas ({why}) : le jeu prendrait Automatique.
+android.gpu_no_cached_memory = Le jeu ne peut pas tourner avec ce pilote : il n'a pas de mémoire que le processeur et le GPU puissent utiliser tous les deux à pleine vitesse. Sans elle, une seule image prendrait des secondes.
 android.gpu_no_vulkan = Aucun pilote Vulkan n'a répondu : le jeu ne peut pas tourner sur ce téléphone.
 android.gpu_takes_custom = Le jeu prend le pilote personnalisé {driver}.
 android.gpu_takes_own_chosen = Le jeu prend le pilote du téléphone, choisi plus haut dans Pilote Vulkan.
