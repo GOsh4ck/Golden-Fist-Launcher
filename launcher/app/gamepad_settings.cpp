@@ -48,13 +48,33 @@ int binding_index(const std::string& id) {
 }
 
 std::string binding_label(int index) {
-    if (index < button_count) {
-        const auto& input = padmap::kInputs[index];
-        return tr("input." + std::string(input.id), input.label);
-    }
-    constexpr std::string_view names[]{"Left stick X axis", "Left stick Y axis", "Right stick X axis", "Right stick Y axis"};
-    const auto axis = index - button_count;
-    return tr("input." + std::string(padmap::kAxes[axis]), names[axis]);
+    const bool button = index < button_count;
+    const auto id = button ? padmap::kInputs[index].id : padmap::kAxes[index - button_count];
+    if (id == "dpad_up") return tr("input.dpad_up", "D-pad Up");
+    if (id == "dpad_down") return tr("input.dpad_down", "D-pad Down");
+    if (id == "dpad_left") return tr("input.dpad_left", "D-pad Left");
+    if (id == "dpad_right") return tr("input.dpad_right", "D-pad Right");
+    if (id == "face_top") return tr("input.face_top", "Top face button (X)");
+    if (id == "face_bottom") return tr("input.face_bottom", "Bottom face button (B)");
+    if (id == "face_left") return tr("input.face_left", "Left face button (Y)");
+    if (id == "face_right") return tr("input.face_right", "Right face button (A)");
+    if (id == "stick_up") return tr("input.stick_up", "Left stick Up");
+    if (id == "stick_down") return tr("input.stick_down", "Left stick Down");
+    if (id == "stick_left") return tr("input.stick_left", "Left stick Left");
+    if (id == "stick_right") return tr("input.stick_right", "Left stick Right");
+    if (id == "plus") return tr("input.plus", "+ (Start)");
+    if (id == "minus") return tr("input.minus", "− (Select)");
+    if (id == "stick_left_click") return tr("input.stick_left_click", "Left stick click");
+    if (id == "stick_right_click") return tr("input.stick_right_click", "Right stick click");
+    if (id == "right_stick_up") return tr("input.right_stick_up", "Right stick Up");
+    if (id == "right_stick_down") return tr("input.right_stick_down", "Right stick Down");
+    if (id == "right_stick_left") return tr("input.right_stick_left", "Right stick Left");
+    if (id == "right_stick_right") return tr("input.right_stick_right", "Right stick Right");
+    if (id == "left_x") return tr("input.left_x", "Left stick X axis");
+    if (id == "left_y") return tr("input.left_y", "Left stick Y axis");
+    if (id == "right_x") return tr("input.right_x", "Right stick X axis");
+    if (id == "right_y") return tr("input.right_y", "Right stick Y axis");
+    return std::string(button ? padmap::kInputs[index].label : id);
 }
 
 std::string& binding(padmap::Profile& profile, int index) {
