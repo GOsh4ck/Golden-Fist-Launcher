@@ -10,7 +10,7 @@ $revision=git -C $root rev-parse HEAD
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $zip=Join-Path $stage 'source.zip'
 $base='d755b1f8fce08d14af27e9e8f2720e8c98495ac0'
-$changed=@(git -C $root diff --name-only --diff-filter=AM $base $revision)
+$changed=@(git -C $root diff --name-only --diff-filter=AM $base $revision -- . ':(exclude).gitattributes')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($changed | Where-Object { $_ -notmatch '^(cmake|launcher|release/input-fix|runtime|tests)/' -or $_ -match '\.(inc|png|jpg|webp|ttf|svg|rpx|exe|dll|wav|ogg)$' }) {
  throw 'Unexpected file in the input fix source overlay.'

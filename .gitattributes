@@ -1,0 +1,5 @@
+# Keep stock game material out of GitHub's automatic release source archives.
+docs/images/** export-ignore
+launcher/ui/tests/ref/** export-ignore
+runtime/src/title/*polish.inc export-ignore
+runtime/src/title/text_russian.inc export-ignore
