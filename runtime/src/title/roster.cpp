@@ -28,6 +28,7 @@
 #include "title/practice_input.h"
 #include "outfit_menu.h"
 
+#include "cafe/input.h"
 #include "cafe/ppc_ops.h"
 #include "cafe/runtime.h"
 #include "cafe/sysmem.h"
@@ -6118,6 +6119,39 @@ void finish_special_assist(PPCContext& ctx, uint8_t* base, uint32_t player) {
 // fighter on human movement, rather than the native waiting/follow route.
 PPC_FUNC(sub_03F53238_orig);
 PPC_FUNC(sub_03F52F20_orig);
+
+// The native fighter decoder's direction table uses D-pad masks. Project
+// the stick flags onto that table for the call, then keep the actual pad bits
+// in the fighter's raw input history (also used to calculate the next edge).
+static void decode_fighter_input(PPCContext& ctx, uint8_t* base) {
+    using namespace cafe::os::vpad;
+    const uint32_t player = ctx.r[3], held = ctx.r[5], pressed = ctx.r[6];
+    const auto direction = [](uint32_t buttons, uint32_t active) {
+        uint32_t result = 0;
+        if (!(active & (kLeft | kRight))) {
+            if (buttons & kStickLLeft) result |= kLeft;
+            if (buttons & kStickLRight) result |= kRight;
+        }
+        if (!(active & (kDown | kUp))) {
+            if (buttons & kStickLDown) result |= kDown;
+            if (buttons & kStickLUp) result |= kUp;
+        }
+        return result;
+    };
+    constexpr uint32_t kRawHeld = 2052, kRawHeldCopy = 2056;
+    const uint32_t previous = load(player + kRawHeld);
+    if (const uint32_t previous_stick = direction(previous, previous))
+        store(player + kRawHeld, previous | previous_stick);
+    const uint32_t stick = direction(held, held);
+    ctx.r[5] = held | stick;
+    ctx.r[6] = pressed | direction(pressed, held);
+    sub_03F52F20_orig(ctx, base);
+    if (stick) {
+        store(player + kRawHeld, held);
+        store(player + kRawHeldCopy, held);
+    }
+}
+
 PPC_FUNC(sub_03F52F20) {
     const uint32_t held = ctx.r[5], pressed = ctx.r[6];
     const title::practice::CombatInput input = title::practice::combat_input(ctx.r[3], held, pressed);
@@ -6132,7 +6166,7 @@ PPC_FUNC(sub_03F52F20) {
     if (assist_route)
         sub_03F53238_orig(ctx, base);
     else
-        sub_03F52F20_orig(ctx, base);
+        decode_fighter_input(ctx, base);
 }
 void trace_assist_lifetime(const char* operation, uint32_t player, bool deferred) {
     if (!traces().eliza_assist || !player) return;
@@ -6188,7 +6222,7 @@ PPC_FUNC(sub_03F53238) {
     ctx.r[5] = input.hold;
     ctx.r[6] = input.pressed;
     if (glide_input || (!owned_before && player && load(player + 0x1e80)))
-        sub_03F52F20_orig(ctx, base);
+        decode_fighter_input(ctx, base);
     else
         sub_03F53238_orig(ctx, base);
     if (trace)
