@@ -1,4 +1,4 @@
-﻿#ifndef Payload
+#ifndef Payload
   #error Set Payload to the staged payload directory.
 #endif
 #ifndef Output
@@ -34,6 +34,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
 Source: "{#Payload}\source.zip"; Flags: dontcopy
+Source: "{#Payload}\base-files.txt"; Flags: dontcopy
 Source: "{#Payload}\revision.txt"; Flags: dontcopy
 Source: "{#Payload}\Install.ps1"; Flags: dontcopy
 Source: "{#Payload}\PackLauncher.py"; Flags: dontcopy
@@ -90,7 +91,10 @@ begin
   ExtractTemporaryFile('Install.ps1');
   ExtractTemporaryFile('PackLauncher.py');
   ExtractTemporaryFile('revision.txt');
-  if Operation.SelectedValueIndex = 0 then ExtractTemporaryFile('source.zip');
+  if Operation.SelectedValueIndex = 0 then begin
+    ExtractTemporaryFile('source.zip');
+    ExtractTemporaryFile('base-files.txt');
+  end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
           ExpandConstant('{tmp}\Install.ps1') + '" -Game "' + WizardDirValue +
           '" -Payload "' + ExpandConstant('{tmp}') + '" -LogPath "' + LogPath + '"';

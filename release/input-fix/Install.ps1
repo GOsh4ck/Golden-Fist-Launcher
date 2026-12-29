@@ -198,9 +198,22 @@ if (!$drive) { throw 'No drive letter is available for the Windows compiler.' }
 Check-Native 'Temporary build drive'
 try {
  $short="$drive\"
- if (!(Test-Path (Join-Path $short 'CMakeLists.txt'))) {
+ $baseFiles=Join-Path $Payload 'base-files.txt'
+ $ready=Join-Path $short '.input-fix-sources-ready'
+ if (!(Test-Path -LiteralPath $ready)) {
+    Write-Output 'Preparing local port sources and applying the input fix overlay...'
+    foreach ($relative in Get-Content -LiteralPath $baseFiles) {
+       $local=Join-Path $launcherRoot $relative
+       if (!(Test-Path -LiteralPath $local -PathType Leaf)) {
+          throw "Original launcher source cache is incomplete: $relative. Open the original 0.11.0 launcher to restore its files and retry."
+       }
+       $destination=Join-Path $short $relative
+       New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
+       Copy-Item -LiteralPath $local -Destination $destination -Force
+    }
     & tar.exe -xf (Join-Path $Payload 'source.zip') -C $short
-    Check-Native 'Source extraction'
+    Check-Native 'Source overlay extraction'
+    [IO.File]::WriteAllText($ready,$release)
  }
  foreach ($dir in 'third_party','build-windows-shaderc') {
     $where=Join-Path $short $dir
@@ -223,7 +236,7 @@ try {
  & $cmake --build $build --target ttt2-ultimate ttt2-launcher -j ([Math]::Min(8,[Environment]::ProcessorCount))
  Check-Native 'Windows Release build'
  $newLauncher=Join-Path $short 'Golden_Fist_Launcher_Input_Pack.exe'
- & $python (Join-Path $Payload 'PackLauncher.py') $short (Join-Path $Payload 'source.zip') (Join-Path $build 'launcher\ttt2-launcher.exe') $newLauncher $release
+ & $python (Join-Path $Payload 'PackLauncher.py') $short (Join-Path $Payload 'source.zip') $baseFiles (Join-Path $build 'launcher\ttt2-launcher.exe') $newLauncher $release
  Check-Native 'Launcher packaging'
  $newVersion=Join-Path $short 'installed-version.txt'
  [IO.File]::WriteAllText($newVersion,$patched+[Environment]::NewLine)
