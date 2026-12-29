@@ -21,3 +21,9 @@ From a checkout of the intended release commit, run PowerShell with Inno Setup 6
     powershell -NoProfile -File release/input-fix/Build.ps1 -ISCC "C:\path\to\ISCC.exe"
 
 The default output directory is build-input-pack. The command packages tracked sources from HEAD and prints the binary size and SHA-256. It checks the archive for game images, binaries and generated or local content. The original LICENSE and THIRD_PARTY_NOTICES.md are retained. The source archive includes the original notices for bundled dependencies.
+
+## Existing input fixes
+
+The installer recognizes the previously deployed combined build at 9ad2acb1 by its component hashes. For rollback, keep the original TTT2 0.11.0 Rollback folder beside the game directory. The installer copies only verified originals from that folder. If the folder is missing, it reports the fixes as installed and leaves the files intact.
+
+Running Install again checks the registered files and repairs missing or original components using the matching local build cache. If that cache is unavailable, choose Restore first and then Install. If unrelated binaries have replaced the recorded files, the installer refuses to overwrite them.

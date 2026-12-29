@@ -26,7 +26,8 @@ $launcherRoot=Join-Path $data 'launcher'
 $gameRoot=(Resolve-Path -LiteralPath $Game).Path.TrimEnd('\')
 $target=Join-Path $gameRoot 'TTT2 Ultimate.exe'
 $launcher=Join-Path (Split-Path $gameRoot) 'Golden_Fist_Launcher-x86_64.exe'
-if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { $launcher=Join-Path $gameRoot 'Golden_Fist_Launcher-x86_64.exe' }
+$insideLauncher=Join-Path $gameRoot 'Golden_Fist_Launcher-x86_64.exe'
+if (!(Test-Path -LiteralPath $launcher -PathType Leaf) -and (Test-Path -LiteralPath $insideLauncher -PathType Leaf)) { $launcher=$insideLauncher }
 $version=Join-Path $launcherRoot 'build-windows-tools\ttt2-installed-version.txt'
 $key=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($gameRoot.ToUpperInvariant()))).Replace('-','').Substring(0,16)
 $root=Join-Path $data "input-fix-0.11.0\$key"
@@ -40,6 +41,10 @@ if (Get-Process 'TTT2 Ultimate','Golden_Fist_Launcher-x86_64' -ErrorAction Silen
 if (Test-Path -LiteralPath $manifest) {
  $records=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
  if ($records.Count -ne $paths.Count) { throw 'Invalid rollback manifest.' }
+ if ($records[1].Target -ieq $insideLauncher -and !(Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    $paths[1]=$insideLauncher
+    $paths[2]=Join-Path $gameRoot 'SDL3.dll'
+ }
  for ($i=0;$i -lt $paths.Count;$i++) {
     if ($records[$i].Target -ine $paths[$i]) { throw 'Rollback manifest targets do not match this installation.' }
     if ($records[$i].Original -and (Hash (Join-Path $root "$i.original")) -ne $records[$i].Original) {
@@ -47,16 +52,89 @@ if (Test-Path -LiteralPath $manifest) {
     }
  }
 } else { $records=@() }
-if ($Rollback) {
- if (!$records.Count) { throw 'No input fix backup exists for this installation.' }
- for ($i=0;$i -lt $paths.Count;$i++) {
-    if (Test-Path -LiteralPath $paths[$i]) {
-       $current=Hash $paths[$i]
-       if ($current -ne $records[$i].Original -and $current -ne $records[$i].Patched) {
-          throw "Cannot restore because a component has changed since installation: $($paths[$i])."
+function Save-Manifest($Entries) {
+ $Entries | ConvertTo-Json | Set-Content -LiteralPath ($manifest+'.part') -Encoding UTF8
+ [IO.File]::Move($manifest+'.part',$manifest)
+}
+function Build-Components([string]$Directory) {
+ @((Join-Path $Directory 'build-windows-tools\ttt2-ultimate.exe'),
+   (Join-Path $Directory 'Golden_Fist_Launcher_Input_Pack.exe'),
+   (Join-Path $Directory 'build-windows-tools\SDL3.dll'),
+   (Join-Path $Directory 'installed-version.txt'))
+}
+function Assert-KnownComponents($Entries,[string]$Operation) {
+ foreach ($entry in $Entries) {
+    if (Test-Path -LiteralPath $entry.Target) {
+       $current=Hash $entry.Target
+       if ($current -ne $entry.Original -and $current -ne $entry.Patched) {
+          throw "Cannot $Operation because a component does not match the recorded original or patched file: $($entry.Target)."
        }
     }
  }
+}
+function Find-LegacyBackup {
+ $names=@('TTT2 Ultimate.exe','Golden_Fist_Launcher-x86_64.exe',$null,'ttt2-installed-version.txt')
+ $originalHashes=@(
+    '2C82B39A6A84E7AC0DCC694B38EA5E8C76896C5407604B8DF8DE4206C4FDC25E',
+    '53D6F7BCCC4BEBC3554C7AD9F09A91C1940C2FC785D04846E603C64B7BE3F796',
+    $null,
+    'EE57CBB15CB4261B25FCD301A088F4DB7A93316A244FA989D6B1498B5A413CFA'
+ )
+ foreach ($folder in Get-ChildItem -LiteralPath (Split-Path $gameRoot) -Directory -Filter 'TTT2 0.11.0 Rollback *') {
+    $backups=@(for ($i=0;$i -lt $paths.Count;$i++) {
+       if ($names[$i]) { Join-Path $folder.FullName $names[$i] } else { $null }
+    })
+    $valid=$true
+    for ($i=0;$i -lt $paths.Count;$i++) {
+       if ($backups[$i] -and (!(Test-Path -LiteralPath $backups[$i] -PathType Leaf) -or (Hash $backups[$i]) -ne $originalHashes[$i])) { $valid=$false; break }
+    }
+    if ($valid) {
+       New-Item -ItemType Directory -Force $root | Out-Null
+       for ($i=0;$i -lt $paths.Count;$i++) {
+          if ($backups[$i]) {
+             $copy=Join-Path $root "$i.original"
+             Copy-Item -LiteralPath $backups[$i] -Destination $copy -Force
+             if ((Hash $copy) -ne $originalHashes[$i]) { throw 'Legacy backup verification failed.' }
+          }
+          [pscustomobject]@{Target=$paths[$i];Original=$originalHashes[$i];Patched=$legacyHashes[$i]}
+       }
+       return
+    }
+ }
+}
+$legacy='0.11.0 9ad2acb1ec41a5e2afa39903cad75797ff3af909'
+$legacyHashes=@(
+ '91A990E05B3DF2E97D35AE1679502512ADD4518FE4F1E949942540DF5A7454D0',
+ 'EC2F9AC0B7847550090B947B15ADF601B816C282B5FD4AEF3190713FB5E4ECDA',
+ '4659D5A1E240E7D58FB92808F84AFEB53395818CEC62385D4796B72977A7D859',
+ 'A1B440F4CFD469F47802A464033A2C9B8C18BBB6FD8A80914373BF270AF15F45'
+)
+$installed=$null
+if (Test-Path -LiteralPath $version -PathType Leaf) { $installed=(Get-Content -Raw -LiteralPath $version).Trim() }
+if (!(Test-Path -LiteralPath (Join-Path $gameRoot '.ttt2-install') -PathType Leaf)) {
+ throw 'Choose the folder containing the Golden Fist Launcher game installation.'
+}
+$rpx=Join-Path $gameRoot 'game\code\Tekken.rpx'
+if (!(Test-Path -LiteralPath $rpx -PathType Leaf) -or (Hash $rpx) -ne 'fc0270465d384386f67804e48716e30bfbe85a5a1004e3a6bfe3ac75f9de5019') {
+ throw 'Unsupported or missing Wii U game executable.'
+}
+if (!$records.Count -and $installed -eq $legacy) {
+ for ($i=0;$i -lt $paths.Count;$i++) {
+    if (!(Test-Path -LiteralPath $paths[$i] -PathType Leaf) -or (Hash $paths[$i]) -ne $legacyHashes[$i]) {
+       throw "Incompatible installed build: the $legacy marker is present, but $($paths[$i]) does not match the verified combined build."
+    }
+ }
+ $records=@(Find-LegacyBackup)
+ if ($records.Count) {
+    Save-Manifest $records
+    Write-Output 'Verified combined build detected. Original rollback backups imported.'
+ } elseif ($Rollback) {
+    throw 'The verified combined build was detected, but its original backup is missing. Restore the TTT2 0.11.0 Rollback folder beside the game and retry.'
+ }
+}
+if ($Rollback) {
+ if (!$records.Count) { throw 'No input fix backup exists for this installation.' }
+ Assert-KnownComponents $records 'restore'
  Write-Output 'Restoring saved components...'
  for ($i=0;$i -lt $paths.Count;$i++) {
     if ($records[$i].Original) { Put (Join-Path $root "$i.original") $paths[$i] }
@@ -65,25 +143,43 @@ if ($Rollback) {
  Move-Item -LiteralPath $manifest -Destination (Join-Path $root ('restored-'+[guid]::NewGuid().ToString('N')+'.json'))
  exit 0
 }
-if (!(Test-Path -LiteralPath $target -PathType Leaf) -or !(Test-Path -LiteralPath $launcher -PathType Leaf) -or
-    !(Test-Path -LiteralPath (Join-Path $gameRoot '.ttt2-install') -PathType Leaf) -or !(Test-Path -LiteralPath $version -PathType Leaf)) {
- throw 'Choose the folder containing TTT2 Ultimate.exe and a complete Golden Fist Launcher installation.'
-}
-$installed=(Get-Content -Raw -LiteralPath $version).Trim()
-if ($installed -ne $base -and ($installed -ne $patched -or !$records.Count)) {
- throw "Incompatible installed build: $installed. This package requires official 0.11.0 ($base)."
-}
-$originalRuntime=Join-Path $launcherRoot 'build-windows-tools\ttt2-ultimate.exe'
-if ($installed -eq $base -and (!(Test-Path -LiteralPath $originalRuntime) -or (Hash $target) -ne (Hash $originalRuntime))) {
- throw 'The selected game executable does not match the cached original 0.11.0 build.'
-}
-$rpx=Join-Path $gameRoot 'game\code\Tekken.rpx'
-if ((Hash $rpx) -ne 'fc0270465d384386f67804e48716e30bfbe85a5a1004e3a6bfe3ac75f9de5019') { throw 'Unsupported Wii U game executable.' }
-if ($installed -eq $patched -and !$($records | Where-Object { !(Test-Path -LiteralPath $_.Target) -or (Hash $_.Target) -ne $_.Patched })) {
- Write-Output 'Already installed. Original backups retained.'
+if ($records.Count) {
+ Assert-KnownComponents $records 'repair'
+ $needsRepair=@(for ($i=0;$i -lt $paths.Count;$i++) {
+    if (!(Test-Path -LiteralPath $paths[$i] -PathType Leaf) -or (Hash $paths[$i]) -ne $records[$i].Patched) { $i }
+ })
+ if (!$needsRepair.Count) {
+    Write-Output 'Already installed. Original backups retained.'
+    exit 0
+ }
+ # Locate the locally built files for the installed revision, even if a newer wizard was used.
+ $repairSources=$null
+ foreach ($workspace in Get-ChildItem -LiteralPath $root -Directory -Filter 'build-*') {
+    $candidate=Build-Components $workspace.FullName
+    $matched=$true
+    foreach ($i in $needsRepair) {
+       if (!(Test-Path -LiteralPath $candidate[$i] -PathType Leaf) -or (Hash $candidate[$i]) -ne $records[$i].Patched) { $matched=$false; break }
+    }
+    if ($matched) { $repairSources=$candidate; break }
+ }
+ if (!$repairSources) { throw 'Verified repair files are missing. Use Restore to recover the original components, then run Install again.' }
+ foreach ($i in $needsRepair) { Put $repairSources[$i] $paths[$i] }
+ Write-Output 'Input fixes repaired. Original backups retained.'
  exit 0
 }
-if ($records.Count) { throw 'An earlier installation is incomplete or modified. Restore its backup before retrying.' }
+if ($installed -eq $legacy) {
+ Write-Output 'The verified combined input fixes are already installed. No original backup was found, so rollback is unavailable until it is provided.'
+ exit 0
+}
+if ($installed -ne $base) {
+ throw "Incompatible installed build: $installed. This package requires official 0.11.0 ($base) or a verified installation of the input fixes."
+}
+$originalRuntime=Join-Path $launcherRoot 'build-windows-tools\ttt2-ultimate.exe'
+if (!(Test-Path -LiteralPath $launcher -PathType Leaf) -or !(Test-Path -LiteralPath $target -PathType Leaf) -or
+    !(Test-Path -LiteralPath $originalRuntime -PathType Leaf) -or (Hash $target) -ne (Hash $originalRuntime)) {
+ throw 'The selected game executable does not match the cached original 0.11.0 build, or the launcher is missing.'
+}
+
 $tools=Join-Path $launcherRoot 'local\windows-tools'
 $clang=Join-Path $tools 'llvm-mingw-20261020-ucrt-x86_64\bin'
 $cmake=Join-Path $tools 'python\cmake\data\bin\cmake.exe'
@@ -141,8 +237,7 @@ try {
     }
     $records += [pscustomobject]@{Target=$paths[$i];Original=$original;Patched=(Hash $sources[$i])}
  }
- $records | ConvertTo-Json | Set-Content -LiteralPath ($manifest+'.part') -Encoding UTF8
- [IO.File]::Move($manifest+'.part',$manifest)
+ Save-Manifest $records
  $done=0
  try {
     for ($i=0;$i -lt $paths.Count;$i++) { Put $sources[$i] $paths[$i]; $done++ }
