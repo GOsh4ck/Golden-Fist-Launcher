@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$ISCC,[string]$Output)
+param([Parameter(Mandatory=$true)][string]$ISCC,[string]$Output)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (!$Output) { $Output=Join-Path $root 'build-input-pack' }
@@ -9,12 +9,12 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 $revision=git -C $root rev-parse HEAD
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $zip=Join-Path $stage 'source.zip'
-git -C $root archive --format=zip --output=$zip $revision
+git -C $root archive --format=zip --output=$zip $revision -- . ':(exclude)docs/images/**' ':(exclude)launcher/ui/tests/ref/**'
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive=[IO.Compression.ZipFile]::OpenRead($zip)
 try {
- $bad=$archive.Entries | Where-Object { $_.FullName -match '^(generated|build[^/]*|local|userdata)/|\.(exe|dll|rpx|rpl|wua|wud|wux|pak)$' }
+ $bad=$archive.Entries | Where-Object { $_.FullName -match '^(generated|build[^/]*|local|userdata|docs/images|launcher/ui/tests/ref)/|\.(exe|dll|rpx|rpl|wua|wud|wux|pak)$' }
  if ($bad) { throw ('Unexpected payload files: '+ ($bad.FullName -join ', ')) }
 } finally { $archive.Dispose() }
 [IO.File]::WriteAllText((Join-Path $stage 'revision.txt'),$revision)
