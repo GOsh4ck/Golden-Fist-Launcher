@@ -395,14 +395,15 @@ bool App::test_input(const std::string& name, const std::vector<std::string>& ar
                                    {"lt", pad::LeftTrigger, ""},         {"rt", pad::RightTrigger, ""},
                                    {"up", pad::DpadUp, "Up"},            {"down", pad::DpadDown, "Down"},
                                    {"left", pad::DpadLeft, "Left"},      {"right", pad::DpadRight, "Right"},
-                                   {"start", pad::Start, ""},            {"back", pad::Back, ""}};
+                                   {"start", pad::Start, ""},            {"back", pad::Back, ""},
+                                   {"leftstick", pad::LeftStick, ""},    {"rightstick", pad::RightStick, ""}};
     const auto button = [&](const std::string& b, double at) -> const PadName* {
         for (const PadName& p : pads) {
             if (b != p.name) continue;
             RawEvent down;
             down.kind = RawEvent::ButtonDown;
             down.device = Device::Gamepad;
-            down.device_id = 7;
+            down.device_id = test_pad_id_ ? test_pad_id_ : 7;
             down.code = p.button;
             down.pad_kind = Glyphs::Xbox;
             RawEvent up = down;
