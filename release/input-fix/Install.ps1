@@ -7,7 +7,11 @@
 $ErrorActionPreference='Stop'
 if ($LogPath) { Start-Transcript -LiteralPath $LogPath -Force | Out-Null }
 function Check-Native { param([string]$Step) if ($LASTEXITCODE) { throw "$Step exited with $LASTEXITCODE" } }
-function Hash([string]$File) { (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash }
+function Hash([string]$File) {
+ $stream=[IO.File]::OpenRead($File)
+ try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-','') }
+ finally { $stream.Dispose() }
+}
 function Put([string]$From,[string]$To) {
  $temp=$To+'.input-fix-part'
  Copy-Item -LiteralPath $From -Destination $temp -Force
@@ -60,6 +64,10 @@ if (!(Test-Path -LiteralPath $target -PathType Leaf) -or !(Test-Path -LiteralPat
 $installed=(Get-Content -Raw -LiteralPath $version).Trim()
 if ($installed -ne $base -and ($installed -ne $patched -or !$records.Count)) {
  throw "Incompatible installed build: $installed. This package requires official 0.11.0 ($base)."
+}
+$originalRuntime=Join-Path $launcherRoot 'build-windows-tools\ttt2-ultimate.exe'
+if ($installed -eq $base -and (!(Test-Path -LiteralPath $originalRuntime) -or (Hash $target) -ne (Hash $originalRuntime))) {
+ throw 'The selected game executable does not match the cached original 0.11.0 build.'
 }
 $rpx=Join-Path $gameRoot 'game\code\Tekken.rpx'
 if ((Hash $rpx) -ne 'fc0270465d384386f67804e48716e30bfbe85a5a1004e3a6bfe3ac75f9de5019') { throw 'Unsupported Wii U game executable.' }
