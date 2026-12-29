@@ -113,7 +113,13 @@ void App::gamepad_rows(const std::string& up) {
     for (int step = 0; step <= 20; ++step) thresholds.push_back(percent(step));
     row("pad:threshold", tr("gamepad.threshold", "Trigger threshold"),
         std::to_string(static_cast<int>(std::lround(profile.trigger_threshold * 100))) + "%", thresholds);
-    for (int i = 0; i < binding_count; ++i) row(binding_id(i), binding_label(i), binding_value(binding(profile, i)));
+    for (int i = 0; i < binding_count; ++i) {
+        Focus focus;
+        focus.group = -1;
+        key_row(*ui_, binding_id(i), {.name = binding_label(i), .key = binding_value(binding(profile, i)),
+                                    .capturing = gamepad_capture_ == i},
+                focus, fitted(SeamFit::CrimsonSkewed));
+    }
 }
 
 void App::gamepad_description() {

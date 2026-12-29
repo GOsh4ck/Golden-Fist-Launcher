@@ -207,7 +207,8 @@ std::filesystem::path file_path() {
 std::optional<Config> Watcher::reload() {
     std::error_code ec;
     const bool exists = std::filesystem::is_regular_file(file_, ec);
-    if (ec) return std::nullopt;
+    if (ec && ec != std::errc::no_such_file_or_directory) return std::nullopt;
+    ec.clear();
     const auto size = exists ? std::filesystem::file_size(file_, ec) : 0;
     const auto modified = exists ? std::filesystem::last_write_time(file_, ec) : std::filesystem::file_time_type{};
     if (ec) return std::nullopt;
