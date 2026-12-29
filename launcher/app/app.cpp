@@ -531,6 +531,7 @@ bool App::pump_input(double t, double draw_at) {
     } else {
         double wake = std::min({draw_at, stage_->next_ambient_time(t),
                                 router_.holding() ? router_.next_repeat_time() : 1e18, window_.next_pad_poll(),
+                                gamepad_capture_ >= 0 ? gamepad_capture_until_ : 1e18,
                                 next_tick_});
         if (toast_until_ > t) wake = std::min(wake, toast_until_);
         // (Rounded up: a wait cut to 0 ms would spin until the wake.)
@@ -578,7 +579,8 @@ bool App::pump_input(double t, double draw_at) {
         } else if (o_.testing) {
             window_.translate(ev, raw, now());
         }
-        if (!quiet_event(ev.type)) changed = true;
+        if (!quiet_event(ev.type) || (screen_ == Screen::kSettings && settings_section_ == "gamepad" &&
+            (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED))) changed = true;
         got = SDL_PollEvent(&ev);
     }
     // (Tests: their input, as the devices would give it: in the order and at the times the devices gave it, so a
@@ -627,6 +629,7 @@ void App::frame(double t) {
     handle(model_->take_effects());
     router_.tick(t);
     key_capture_tick(t);
+    if (gamepad_capture_ >= 0 && (t >= gamepad_capture_until_ || screen_ != Screen::kSettings)) gamepad_capture_ = -1;
     name_edit_tick(t);
     // The install, an update, the uninstall and the launcher's update fill Home while they run, and their end stays
     // there until it is closed.
@@ -1661,7 +1664,15 @@ void App::on_events(const std::vector<Event>& events) {
         case EventKind::Context2:
             if (task_screen_ && screen_ == Screen::kHome && !view_.dialog && !picker_) activate("details");
             break;
+        case EventKind::SecondaryClick:
+            if (screen_ == Screen::kSettings && settings_section_ == "gamepad" && !view_.dialog && !picker_)
+                gamepad_clear(e.id);
+            break;
         case EventKind::Context1:
+            if (screen_ == Screen::kSettings && settings_section_ == "gamepad" && !view_.dialog && !picker_) {
+                gamepad_clear(e.id);
+                break;
+            }
             // (The browser: F / X shows or hides the hidden folders, as Ctrl+H.)
             if (picker_ && !view_.dialog) {
 #ifndef _WIN32
