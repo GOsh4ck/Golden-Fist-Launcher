@@ -18,12 +18,12 @@ function Put([string]$From,[string]$To) {
  } else { [IO.File]::Move($temp,$To) }
 }
 $data=Join-Path $env:LOCALAPPDATA 'TTT2Ultimate'
-$home=Join-Path $data 'launcher'
+$launcherRoot=Join-Path $data 'launcher'
 $gameRoot=(Resolve-Path -LiteralPath $Game).Path.TrimEnd('\')
 $target=Join-Path $gameRoot 'TTT2 Ultimate.exe'
 $launcher=Join-Path (Split-Path $gameRoot) 'Golden_Fist_Launcher-x86_64.exe'
 if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { $launcher=Join-Path $gameRoot 'Golden_Fist_Launcher-x86_64.exe' }
-$version=Join-Path $home 'build-windows-tools\ttt2-installed-version.txt'
+$version=Join-Path $launcherRoot 'build-windows-tools\ttt2-installed-version.txt'
 $key=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($gameRoot.ToUpperInvariant()))).Replace('-','').Substring(0,16)
 $root=Join-Path $data "input-fix-0.11.0\$key"
 $manifest=Join-Path $root 'rollback.json'
@@ -68,14 +68,14 @@ if ($installed -eq $patched -and !$($records | Where-Object { !(Test-Path -Liter
  exit 0
 }
 if ($records.Count) { throw 'An earlier installation is incomplete or modified. Restore its backup before retrying.' }
-$tools=Join-Path $home 'local\windows-tools'
+$tools=Join-Path $launcherRoot 'local\windows-tools'
 $clang=Join-Path $tools 'llvm-mingw-20261020-ucrt-x86_64\bin'
 $cmake=Join-Path $tools 'python\cmake\data\bin\cmake.exe'
 $ninja=Join-Path $tools 'python\bin\ninja.exe'
 $python=Join-Path $tools 'python-runtime\python\python.exe'
-$recomp=Join-Path $home 'build-windows-tools\recomp\cafe-recomp.exe'
-$deps=Join-Path $home 'build-windows-tools\_deps'
-foreach ($required in @($cmake,$ninja,$python,$recomp,(Join-Path $clang 'clang++.exe'),(Join-Path $home 'third_party\windows'),(Join-Path $home 'build-windows-shaderc\libshaderc\libshaderc_shared.dll.a'))) {
+$recomp=Join-Path $launcherRoot 'build-windows-tools\recomp\cafe-recomp.exe'
+$deps=Join-Path $launcherRoot 'build-windows-tools\_deps'
+foreach ($required in @($cmake,$ninja,$python,$recomp,(Join-Path $clang 'clang++.exe'),(Join-Path $launcherRoot 'third_party\windows'),(Join-Path $launcherRoot 'build-windows-shaderc\libshaderc\libshaderc_shared.dll.a'))) {
  if (!(Test-Path -LiteralPath $required)) { throw "Required files from the original 0.11.0 setup are missing: $required" }
 }
 $work=Join-Path $root "build-$release"
@@ -92,7 +92,7 @@ try {
  }
  foreach ($dir in 'third_party','build-windows-shaderc') {
     $where=Join-Path $short $dir
-    if (!(Test-Path $where)) { New-Item -ItemType Junction -Path $where -Target (Join-Path $home $dir) | Out-Null }
+    if (!(Test-Path $where)) { New-Item -ItemType Junction -Path $where -Target (Join-Path $launcherRoot $dir) | Out-Null }
  }
  $generated=Join-Path $short 'generated\ttt2-windows'
  if (!(Test-Path (Join-Path $generated 'sources.cmake'))) {
