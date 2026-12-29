@@ -599,7 +599,7 @@ bool App::pump_input(double t, double draw_at) {
         it = test_raw_.erase(it);
         changed = true;
     }
-    if (!o_.testing) test_idle_hooks(now());
+    if (!o_.testing || test_pad_) test_idle_hooks(now());
     // Ambient motion only while the window is seen and has the player: not while the game runs.
     stage_->set_ambient(window_.focused() && window_.visible() && !game_running);
     // Programs' lines and ends, posted work, later starts handed over.

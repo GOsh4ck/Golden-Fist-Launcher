@@ -238,7 +238,7 @@ void App::settings(const Box& crimson, const Box& blue) {
     for (const m::FolderRow& f : sv.folders) screen_actions_[f.browse.id] = f.browse;
     {
         auto g = ui.open("st/crimson", crimson);
-        // (Too narrow for every section on one line even shrunk - Windows' five at a large Text size: on two
+        // (Too narrow for every section on one line even shrunk - with a large Text size: on two
         // lines. The room: from the half's left to the seam at the row's foot, its scroll bar's room taken off.)
         Box secs_box = fit(Box{.margin = {0, 0, 0, 14}}, SeamFit::CrimsonRect);
         if (crimson.seam && tabs.size() > 1) {

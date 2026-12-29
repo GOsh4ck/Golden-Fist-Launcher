@@ -195,6 +195,9 @@ bool App::gamepad_activate(const std::string& id) {
         gamepad_capture_ = index;
         gamepad_capture_until_ = now() + 10;
         router_.release_all();
+    } else {
+        toast(tr("settings.gamepad", "Gamepad"),
+              tr("gamepad.connect", "Connect a controller to capture an input."), true);
     }
     return true;
 }

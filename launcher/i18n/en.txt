@@ -1737,6 +1737,7 @@ gamepad.bind_about = Choose the input that the game receives from this controlle
 gamepad.capture = Press a controller button or move a stick. Esc or right-click cancels.
 gamepad.capture_axis = Move an analog axis. Esc or right-click cancels.
 gamepad.clear_hint = Left-click or confirm to bind. Right-click, F, or the controller’s X (left face button) clears the binding.
+gamepad.connect = Connect a controller to capture an input.
 gamepad.default = Default profile
 gamepad.profile = Controller profile
 gamepad.profile_about = Choose a connected controller to edit its profile. Controllers without their own profile use the default profile.
