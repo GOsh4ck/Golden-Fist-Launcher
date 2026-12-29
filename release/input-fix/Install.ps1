@@ -1,4 +1,4 @@
-﻿param(
+param(
  [Parameter(Mandatory=$true)][string]$Game,
  [Parameter(Mandatory=$true)][string]$Payload,
  [string]$LogPath,
@@ -38,7 +38,7 @@ $patched="0.11.0 $release"
 $paths=@($target,$launcher,(Join-Path (Split-Path $launcher) 'SDL3.dll'),$version)
 if (Get-Process 'TTT2 Ultimate','Golden_Fist_Launcher-x86_64' -ErrorAction SilentlyContinue) { throw 'Close Golden Fist Launcher and the game first.' }
 if (Test-Path -LiteralPath $manifest) {
- $records=@(Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json)
+ $records=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
  if ($records.Count -ne $paths.Count) { throw 'Invalid rollback manifest.' }
  for ($i=0;$i -lt $paths.Count;$i++) {
     if ($records[$i].Target -ine $paths[$i]) { throw 'Rollback manifest targets do not match this installation.' }
@@ -49,6 +49,14 @@ if (Test-Path -LiteralPath $manifest) {
 } else { $records=@() }
 if ($Rollback) {
  if (!$records.Count) { throw 'No input fix backup exists for this installation.' }
+ for ($i=0;$i -lt $paths.Count;$i++) {
+    if (Test-Path -LiteralPath $paths[$i]) {
+       $current=Hash $paths[$i]
+       if ($current -ne $records[$i].Original -and $current -ne $records[$i].Patched) {
+          throw "Cannot restore because a component has changed since installation: $($paths[$i])."
+       }
+    }
+ }
  Write-Output 'Restoring saved components...'
  for ($i=0;$i -lt $paths.Count;$i++) {
     if ($records[$i].Original) { Put (Join-Path $root "$i.original") $paths[$i] }
