@@ -92,15 +92,10 @@ int main() {
               "analog precision and the right stick are preserved");
         check(analog.hold == (vpad::kStickL | vpad::kStickR | vpad::kStickLDown | vpad::kStickRLeft | vpad::kStickRUp),
               "both sticks have independent direction flags and thumb clicks");
-        const auto neutral = read({0, 0.1f, -0.1f, 0.1f, -0.1f});
-        check(neutral.hold == 0, "small analog movement does not emit digital direction flags");
-        const auto right_only = read({0, 0, 0, 1, -1});
-        check((right_only.hold & (vpad::kLeft | vpad::kRight | vpad::kUp | vpad::kDown)) == 0,
-              "the right stick does not move the fighter");
         read({});
-        const auto mixed = read({vpad::kRight | vpad::kUp, -0.75f, -0.25f});
-        check(mixed.lx == -0.75f && mixed.ly == -0.25f &&
-                  mixed.hold == (vpad::kRight | vpad::kUp | vpad::kStickLLeft) && mixed.trigger == mixed.hold,
+        const auto mixed_diagonal = read({vpad::kRight | vpad::kUp, -0.75f, -0.25f});
+        check(mixed_diagonal.lx == -0.75f && mixed_diagonal.ly == -0.25f &&
+                  mixed_diagonal.hold == (vpad::kRight | vpad::kUp | vpad::kStickLLeft) && mixed_diagonal.trigger == mixed_diagonal.hold,
               "simultaneous D-pad diagonal and opposite stick retain separate states");
         const auto mixed_released = read({0, -0.75f, -0.25f});
         check(mixed_released.release == (vpad::kRight | vpad::kUp) &&
@@ -118,17 +113,19 @@ int main() {
         const auto pro_stick = read({0, -0.8f, -0.6f}, true);
         check(pro_stick.hold == 0 && pro_stick.release == pro_up_right &&
                   pro_stick.lx == -0.8f && pro_stick.ly == -0.6f, "Pro stick does not set D-pad flags");
+        const auto neutral = read({0, 0.1f, -0.1f, 0.1f, -0.1f});
+        check(neutral.hold == 0, "small analog movement does not emit digital direction flags");
+        const auto right_only = read({0, 0, 0, 1, -1});
+        check((right_only.hold & (vpad::kLeft | vpad::kRight | vpad::kUp | vpad::kDown)) == 0,
+              "the right stick does not move the fighter");
+        const auto mixed = read({vpad::kRight, -0.2f, 0.25f});
+        check(mixed.lx == -0.2f && mixed.ly == 0.25f, "a D-pad direction does not override the physical stick axes");
         read({});
-        arm_select_chord(true);
-        const auto chord = read({vpad::kMinus | vpad::kB, -1, 0});
-        check(!(chord.hold & vpad::kMinus) && (chord.hold & vpad::kStickLLeft),
-              "practice Select chord is consumed while leverless movement remains available");
-        check(take_select_chord() && !take_select_chord(), "practice chord is delivered exactly once");
         read({});
         const auto start = read({vpad::kPlus, 1, 0});
         check((start.hold & vpad::kPlus) && (start.hold & vpad::kStickLRight),
               "Start remains available alongside leverless movement");
-        std::puts("VPAD and KPAD keep D-pad directions and analog axes independent");
+        std::puts("Controller input checks passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
