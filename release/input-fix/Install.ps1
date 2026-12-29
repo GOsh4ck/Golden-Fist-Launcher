@@ -208,7 +208,10 @@ try {
           throw "Original launcher source cache is incomplete: $relative. Open the original 0.11.0 launcher to restore its files and retry."
        }
        $destination=Join-Path $short $relative
-       New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
+       $parent=Split-Path $destination
+       if (!(Test-Path -LiteralPath $parent -PathType Container)) {
+          [IO.Directory]::CreateDirectory($parent) | Out-Null
+       }
        Copy-Item -LiteralPath $local -Destination $destination -Force
     }
     & tar.exe -xf (Join-Path $Payload 'source.zip') -C $short

@@ -19,7 +19,7 @@ An **unofficial** add-on for the Windows x64 edition of [Petexy/Golden-Fist-Laun
 ## Install, repair, and remove
 
 1. Close the game and launcher. Run the setup EXE and verify the detected game folder, or browse to it.
-2. Select **Build and install input fixes**. Setup verifies compatibility and builds locally using the existing tools.
+2. Select **Build and install input fixes**. Setup verifies compatibility and builds locally using the existing tools and stock launcher source cache. The public EXE contains only the input-fix source overlay and notices. The Polish interface and game translations are reused from the stock launcher files on your PC.
 3. To verify or repair the installation, run the same installer again. Repair uses matching local build files for missing components or components restored to their original versions.
 4. To remove the fixes, run the installer, select the same game folder, and choose **Restore the original files**.
 
