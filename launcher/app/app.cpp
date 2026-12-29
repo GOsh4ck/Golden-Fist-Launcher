@@ -550,6 +550,7 @@ bool App::pump_input(double t, double draw_at) {
         } else if (ev.type == SDL_EVENT_RENDER_TARGETS_RESET) {
             textures_->targets_reset();
         } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            gamepad_capture_ = -1;
             router_.release_all();
             model_->deactivated();
         } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
